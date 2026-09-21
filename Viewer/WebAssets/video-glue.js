@@ -8,6 +8,7 @@
   const errBox = document.getElementById('errBox');
   const openExternal = document.getElementById('openExternal');
   const overlayEl = document.getElementById('overlay');
+  window.DetailsRender.bindCopy(overlayEl); // プロンプト欄の「コピー」ボタン
   const overlayResizer = document.getElementById('overlayResizer');
   const sideBtns = document.getElementById('sideBtns');
   const detailBtn = document.getElementById('detailBtn');

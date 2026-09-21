@@ -725,6 +725,7 @@
 
   // ---- 詳細オーバーレイ（仕様 §4.3。D キーでトグル） ----
   const overlayEl = document.getElementById('overlay');
+  window.DetailsRender.bindCopy(overlayEl); // プロンプト欄の「コピー」ボタン
   const overlayResizer = document.getElementById('overlayResizer');
   let overlayVisible = false;
   function toggleOverlay() {

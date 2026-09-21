@@ -42,6 +42,16 @@
     /* 複数シーン (Contex Loop 等) のプロンプト内にホストが挿入する区切り見出し行。
        本文と区別するため色付き＋太字にする（明背景ペイン用の配色）。 */
     .prompt .prompt-scene-header { color: #9a6400; font-weight: bold; }
+    /* 見出し行右端のコピーボタン（常時表示・アイコン）。押すと一時的に「コピーしました」の文字になる */
+    .section.has-copy { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .section .copy-btn {
+      flex: 0 0 auto; display: inline-flex; align-items: center; height: 18px; margin: -2px 0;
+      padding: 0 4px; font: inherit; font-weight: normal; font-size: 11px; line-height: 1;
+      color: var(--text-secondary); background: transparent; border: 1px solid transparent; border-radius: 4px; cursor: pointer;
+    }
+    .section .copy-btn:hover { color: var(--text-primary); background: #e8e5d9; border-color: #c8c4b8; }
+    .section .copy-btn .copy-icon { display: block; }
+    .section .copy-btn.done { color: var(--accent-green); }
     .grid { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; font-size: 12px; }
     .grid .pk { color: #555; }
     .grid .pv { color: #1a1a1a; word-break: break-all; }
@@ -174,6 +184,7 @@
     </div>
   </div>
 
+  <script src="details-render.js"></script>
   <script src="details-glue.js"></script>
 </body>
 </html>

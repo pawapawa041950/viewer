@@ -383,6 +383,16 @@ body { display: flex; flex-direction: row; }
 .overlay .prompt.neg { color: #e6a9a9; }
 /* 複数シーン (Contex Loop 等) のプロンプト内にホストが挿入する区切り見出し行（暗背景用）。 */
 .overlay .prompt .prompt-scene-header { color: #ffcc66; font-weight: bold; }
+/* 見出し行右端のコピーボタン（常時表示・アイコン）。押すと一時的に「コピーしました」の文字になる */
+.overlay .section.has-copy { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.overlay .section .copy-btn {
+  flex: 0 0 auto; display: inline-flex; align-items: center; height: 18px; margin: -2px 0;
+  padding: 0 4px; font: inherit; font-weight: normal; font-size: 11px; line-height: 1;
+  color: #8aa; background: transparent; border: 1px solid transparent; border-radius: 4px; cursor: pointer;
+}
+.overlay .section .copy-btn:hover { color: #eee; background: #1b2740; border-color: #3a4a66; }
+.overlay .section .copy-btn .copy-icon { display: block; }
+.overlay .section .copy-btn.done { color: #8fe0a8; }
 .overlay .grid { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; }
 .overlay .grid .pk { color: #8aa; }
 .overlay .grid .pv { color: #eee; word-break: break-all; }

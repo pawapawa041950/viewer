@@ -255,8 +255,11 @@
     model: ['none', 'or'],
   };
 
-  // path -> { positive:Set, negative:Set, model:Set, hasPrompt:bool }
+  // path -> { positive:Set, negative:Set, model:Set, hasPrompt:bool, mtime:number }
   let tagDataByPath = new Map();
+  // 全読み込み中は一覧からのスナップショットを保留し、読み込み完了後にまとめて差分適用する。
+  let tagsLoading = false;
+  let pendingSnapshot = null;
   // category -> Map<tag, count>
   let allTags = { positive: new Map(), negative: new Map(), model: new Map() };
   // 有効フィルタ。値は 'and' | 'or'。none のタグは入れない。
@@ -382,27 +385,99 @@
 
     body.innerHTML = '<div class="tag-filter-loading">タグ読み込み中...</div>';
 
+    tagsLoading = true;
+    pendingSnapshot = null;
     let prompts = [];
     try { prompts = await invoke('get_all_image_prompts'); } catch { prompts = []; }
     if (abort.aborted) return;
     if (!Array.isArray(prompts)) prompts = [];
 
-    for (const item of prompts) {
-      const tags = tagsFromEntry(item);
-      const hasAny = tags.positive.length > 0 || tags.negative.length > 0 || tags.model.length > 0;
-      if (hasAny) {
-        tagDataByPath.set(item.path, {
-          positive: new Set(tags.positive), negative: new Set(tags.negative),
-          model: new Set(tags.model), hasPrompt: true,
-        });
-        for (const cat of TAG_CATEGORIES)
-          for (const t of tags[cat]) allTags[cat].set(t, (allTags[cat].get(t) || 0) + 1);
-      } else {
-        tagDataByPath.set(item.path, { positive: new Set(), negative: new Set(), model: new Set(), hasPrompt: false });
+    for (const item of prompts) addIndexEntry(item);
+    if (abort.aborted) return;
+    tagsLoading = false;
+    renderTagFilterUI();
+    // 読み込み中に届いたスナップショットがあれば、その時点の一覧に合わせて差分適用。
+    if (pendingSnapshot) { const s = pendingSnapshot; pendingSnapshot = null; applyListSnapshot(s); }
+  }
+
+  // ---- タグ索引の差分更新（仕様 §7・数千ファイル規模でも全再読込しない） ----
+  // 1 件を索引に追加し、タグ件数を増やす。
+  function addIndexEntry(item) {
+    const tags = tagsFromEntry(item);
+    const hasAny = tags.positive.length > 0 || tags.negative.length > 0 || tags.model.length > 0;
+    const mtime = typeof item.mtime === 'number' ? item.mtime : 0;
+    if (hasAny) {
+      tagDataByPath.set(item.path, {
+        positive: new Set(tags.positive), negative: new Set(tags.negative),
+        model: new Set(tags.model), hasPrompt: true, mtime,
+      });
+      for (const cat of TAG_CATEGORIES)
+        for (const t of tags[cat]) allTags[cat].set(t, (allTags[cat].get(t) || 0) + 1);
+    } else {
+      tagDataByPath.set(item.path, { positive: new Set(), negative: new Set(), model: new Set(), hasPrompt: false, mtime });
+    }
+  }
+  // 1 件を索引から外し、タグ件数を減らす。ファイルは読まない（削除はこれだけで済む）。
+  // 件数が 0 になったタグは項目から消すが、絞り込みに使用中のタグは 0 件のまま残す。
+  function removeIndexEntry(path) {
+    const data = tagDataByPath.get(path);
+    if (!data) return;
+    tagDataByPath.delete(path);
+    if (!data.hasPrompt) return;
+    for (const cat of TAG_CATEGORIES) {
+      for (const t of data[cat]) {
+        const n = (allTags[cat].get(t) || 0) - 1;
+        if (n > 0) allTags[cat].set(t, n);
+        else if (getTagState(cat, t) !== 'none') allTags[cat].set(t, 0);
+        else allTags[cat].delete(t);
       }
     }
-    if (abort.aborted) return;
+  }
+  // 一覧から届いた「現在の画像一覧」[[path, mtime], ...] と索引を突き合わせて差分だけ反映する。
+  // 消えたパス＝索引から外す（読み込みなし）、増えたパス＝その分だけメタデータを読む、
+  // 更新日時が変わったパス＝外してから読み直す。
+  async function applyListSnapshot(images) {
+    if (!Array.isArray(images)) return;
+    if (tagsLoading) { pendingSnapshot = images; return; }
+    const seen = new Set();
+    const toRead = [];
+    for (const [path, mtime] of images) {
+      seen.add(path);
+      const cur = tagDataByPath.get(path);
+      if (!cur) toRead.push(path);
+      else if (cur.mtime && mtime && cur.mtime !== mtime) { removeIndexEntry(path); toRead.push(path); }
+    }
+    const removed = [];
+    for (const path of tagDataByPath.keys()) if (!seen.has(path)) removed.push(path);
+    for (const path of removed) removeIndexEntry(path);
+    if (removed.length === 0 && toRead.length === 0) return;
+
+    if (toRead.length > 0) {
+      const gen = tagLoadingAbort;
+      let prompts = [];
+      try { prompts = await invoke('get_image_prompts_for', { paths: toRead }); } catch { prompts = []; }
+      if (gen !== tagLoadingAbort || tagsLoading) return; // 途中でフォルダーが変わった
+      if (Array.isArray(prompts)) for (const item of prompts) addIndexEntry(item);
+    }
+    refreshTagPanel();
+  }
+  // タグ項目を描き直す。絞り込みの選択状態・表示中タブ・検索欄の文字・スクロール位置は保つ。
+  function refreshTagPanel() {
+    const body = document.getElementById('tagFilterBody');
+    const searches = {}, scrolls = {};
+    if (body) {
+      body.querySelectorAll('input[data-search-cat]').forEach((i) => { searches[i.dataset.searchCat] = i.value; });
+      body.querySelectorAll('[data-list-cat]').forEach((l) => { scrolls[l.dataset.listCat] = l.scrollTop; });
+    }
     renderTagFilterUI();
+    if (body) {
+      body.querySelectorAll('input[data-search-cat]').forEach((i) => {
+        const q = searches[i.dataset.searchCat];
+        if (q) { i.value = q; filterTagList(i.dataset.searchCat, q); }
+      });
+      body.querySelectorAll('[data-list-cat]').forEach((l) => { if (scrolls[l.dataset.listCat]) l.scrollTop = scrolls[l.dataset.listCat]; });
+    }
+    applyTagFilter(); // 絞り込み中なら新しい索引で可視集合を計算し直して一覧へ再通知
   }
 
   function renderTagFilterUI() {
@@ -692,6 +767,11 @@
     });
     // フォルダーが変わったらタグ一覧を再構築（仕様 §7）。
     window.__TAURI__.event.listen('folder_changed', () => loadTagsForDirectory());
+    // 同じフォルダー内の増減・更新は一覧のスナップショットとの差分で追従（全再読込しない）。
+    window.__TAURI__.event.listen('list_snapshot', (e) => {
+      const p = e && e.payload;
+      applyListSnapshot(p && p.images).catch(() => {});
+    });
     // サムネイル表示設定の変更に追従（フォルダー/書庫のサムネイル ON/OFF）。
     window.__TAURI__.event.listen('view_settings_changed', (e) => applyThumbSettings(e && e.payload));
   }

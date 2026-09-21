@@ -1567,12 +1567,36 @@ public partial class MainWindow : Window
                 var folder = tab.WatchedFolder;
                 return await Task.Run<object?>(() => GetAllImagePrompts(folder));
             });
+            // 差分更新用：指定パスだけメタデータを読む（増えた／更新されたファイル分のみ）。
+            bridge.Register("get_image_prompts_for", async args =>
+            {
+                var paths = StrArray(args, "paths");
+                return await Task.Run<object?>(() =>
+                {
+                    var list = new List<object>();
+                    foreach (var p in paths)
+                    {
+                        if (string.IsNullOrEmpty(p) || !FileTypes.IsImage(p) || !File.Exists(p)) continue;
+                        long? mtime = null;
+                        try { mtime = new DateTimeOffset(new FileInfo(p).LastWriteTimeUtc, TimeSpan.Zero).ToUnixTimeMilliseconds(); } catch { }
+                        list.Add(PromptEntry(p, mtime));
+                    }
+                    return list;
+                });
+            });
         }
 
         // 一覧ペイン（タブごと）専用コマンド。
         if (tab != null && !isDetails)
         {
             // 一覧→「同じタブ」の詳細ペインへ選択を中継（タブ内直結。アクティブ判定は不要）。
+            // 一覧の「現在の画像一覧」（パス＋更新日時）を詳細ペインへ中継（タグ索引の差分更新用）。
+            bridge.Register("list_snapshot", args =>
+            {
+                var images = args.TryGetProperty("images", out var im) ? im.Clone() : default;
+                tab.DetailsBridge?.EmitEvent("list_snapshot", new { images });
+                return (object?)null;
+            });
             bridge.Register("selection_changed", args =>
             {
                 var paths = StrArray(args, "paths");
@@ -2420,22 +2444,26 @@ public partial class MainWindow : Window
 
         var list = new List<object>();
         foreach (var f in ListingService.GetFiles(folder).Where(x => !x.IsDir && x.IsImage))
-        {
-            string positive = "", negative = "", model = "";
-            try
-            {
-                var md = AiImageMetadataService.Extract(f.Path);
-                if (md is { HasAiData: true })
-                {
-                    positive = md.Positive ?? "";
-                    negative = md.Negative ?? "";
-                    model = md.Model ?? "";
-                }
-            }
-            catch { /* 壊れた画像はタグなし扱い */ }
-            list.Add(new { path = f.Path, positive, negative, model });
-        }
+            list.Add(PromptEntry(f.Path, f.ModifiedAt));
         return list;
+    }
+
+    // タグ索引 1 件分（パス／更新日時／プロンプト／モデル）。更新日時は差分更新の同一判定に使う。
+    private static object PromptEntry(string path, long? mtime)
+    {
+        string positive = "", negative = "", model = "";
+        try
+        {
+            var md = AiImageMetadataService.Extract(path);
+            if (md is { HasAiData: true })
+            {
+                positive = md.Positive ?? "";
+                negative = md.Negative ?? "";
+                model = md.Model ?? "";
+            }
+        }
+        catch { /* 壊れた画像はタグなし扱い */ }
+        return new { path, mtime, positive, negative, model };
     }
 
     // ---- クリップボード（仕様 §2.1） ----

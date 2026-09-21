@@ -49,6 +49,14 @@
     const files = entries.filter((e) => !e.is_dir);
     folderCounts = { total: files.length, supported: files.filter(isSupportedEntry).length };
   }
+  // 詳細ペインのタグ索引を差分更新させるための「現在の画像一覧」（パスと更新日時だけ）。
+  // 一覧が既に列挙した結果を渡すだけなので追加のディスクアクセスは無い。詳細ペイン側が
+  // 自分の索引と突き合わせて、消えたパスは索引から外し、増えた／更新されたパスだけ読む。
+  function sendListSnapshot(entries) {
+    const images = [];
+    for (const e of entries) if (e.is_image && !e.is_dir) images.push([e.path, e.modified_at ?? 0]);
+    invoke('list_snapshot', { images }).catch(() => {});
+  }
   // 選択の通知（ホスト経由で詳細ペインへ）。フォルダーの件数と、選択中ファイルの合計サイズ／
   // フォルダー数を添える（フォルダーのサイズは数えない）。
   function notifySelectionToHost(paths, archivePath) {
@@ -427,6 +435,7 @@
     if (myLoad !== loadSeq) return; // 古い結果は破棄（新しいロードがスピナーを管理）
     hideSpinner();
     updateFolderStats(entries); // 件数は隠す前に数える
+    if (!inArchive) sendListSnapshot(entries); // タグ索引の差分更新用
     if (!showUnsupported) entries = entries.filter(isSupportedEntry); // 非対応ファイルを隠す
 
     grid.innerHTML = '';
@@ -485,6 +494,7 @@
     }
     if (myLoad !== loadSeq) return;
     updateFolderStats(entries); // 件数は隠す前に数える
+    sendListSnapshot(entries);  // タグ索引の差分更新用（削除は索引から外すだけ、追加分だけ読む）
     if (!showUnsupported) entries = entries.filter(isSupportedEntry); // 非対応ファイルを隠す
 
     const prevSel = FileList.getSelectedPaths();

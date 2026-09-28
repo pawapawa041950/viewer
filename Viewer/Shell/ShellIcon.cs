@@ -33,6 +33,44 @@ internal static class ShellIcon
         }
     }
 
+    // システムイメージリストのアイコン番号 → 凍結済みアイコン。同じ見た目のアイコン（大半は
+    // 汎用フォルダー）を 1 個のビットマップで共有し、子が数万件あるフォルダーを列挙しても
+    // アイコンのメモリが件数に比例して増えないようにする。
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, ImageSource?> s_byIndex = new();
+
+    /// <summary>項目のアイコンを、システムアイコン番号単位のキャッシュ経由で返す。失敗時 null。
+    /// 番号が取れない項目は <see cref="Get"/> に落とす（共有しない）。</summary>
+    public static ImageSource? GetShared(IShellItem item)
+    {
+        int index = SystemIconIndex(item);
+        if (index < 0) return Get(item);
+        if (s_byIndex.TryGetValue(index, out var cached)) return cached;
+        var icon = Get(item);
+        // 取得失敗（null）はキャッシュしない：一時的な失敗で同じ番号の全項目が無地になるのを避ける。
+        return icon == null ? null : s_byIndex.GetOrAdd(index, icon);
+    }
+
+    private static int SystemIconIndex(IShellItem item)
+    {
+        IntPtr pidl = IntPtr.Zero;
+        try
+        {
+            if (ShellInterop.SHGetIDListFromObject(item, out pidl) != 0 || pidl == IntPtr.Zero) return -1;
+            var info = new ShellInterop.SHFILEINFO();
+            var r = ShellInterop.SHGetFileInfo(pidl, 0, ref info, (uint)Marshal.SizeOf<ShellInterop.SHFILEINFO>(),
+                ShellInterop.SHGFI_PIDL | ShellInterop.SHGFI_SYSICONINDEX | ShellInterop.SHGFI_SMALLICON);
+            return r == IntPtr.Zero ? -1 : info.iIcon;
+        }
+        catch
+        {
+            return -1;
+        }
+        finally
+        {
+            if (pidl != IntPtr.Zero) Marshal.FreeCoTaskMem(pidl);
+        }
+    }
+
     // GetImage が返す HBITMAP（32bpp 乗算済みアルファ）から Pbgra32 の BitmapSource を作る。
     // ピクセルは GetDIBits に「トップダウン（負の高さ）」で要求して取り出す：DIB の格納方向は
     // ソースにより異なり（アイコン=ボトムアップ、動画サムネイル=トップダウンの実例あり、

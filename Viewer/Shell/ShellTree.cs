@@ -4,7 +4,7 @@ namespace Viewer.Shell;
 
 /// <summary>
 /// シェル名前空間のノード。表示名・ファイルシステムパス・解析パス（再生成用）・子の有無・
-/// アイコン（生成時に取得して凍結済み）を保持する。COM オブジェクト（IShellItem）は保持せず、
+/// アイコン（凍結済み）を保持する。COM オブジェクト（IShellItem）は保持せず、
 /// 子の列挙は <see cref="ParsingName"/> から別スレッドで作り直して行う（UI を固めないため）。
 /// </summary>
 public sealed class ShellNode
@@ -17,11 +17,14 @@ public sealed class ShellNode
     public bool HasChildren { get; }
     /// <summary>圧縮ファイル（zip/7z/rar 等）のノードか。true ならツリー選択時に一覧で「書庫展開」する。</summary>
     public bool IsArchive { get; }
-    /// <summary>シェルアイコン（生成時に取得・凍結済み。UI スレッドからそのまま使える）。</summary>
+    /// <summary>シェルアイコン（凍結済み。UI スレッドからそのまま使える）。列挙時に取得しなかった
+    /// ノード（子が多いフォルダーの後続分）は null で、<see cref="LoadIconAsync"/> で後から取る。</summary>
     public System.Windows.Media.ImageSource? Icon { get; }
+    /// <summary>アイコンを列挙時に取らず、表示されるときに取得するノードか。</summary>
+    public bool IconDeferred { get; }
 
     internal ShellNode(string displayName, string? fsPath, string? parsingName, bool hasChildren,
-                       System.Windows.Media.ImageSource? icon, bool isArchive = false)
+                       System.Windows.Media.ImageSource? icon, bool isArchive = false, bool iconDeferred = false)
     {
         DisplayName = displayName;
         FileSystemPath = fsPath;
@@ -29,12 +32,14 @@ public sealed class ShellNode
         HasChildren = hasChildren;
         Icon = icon;
         IsArchive = isArchive;
+        IconDeferred = iconDeferred;
     }
 
     /// <summary>子フォルダーをバックグラウンドで列挙する（ネットワーク等でも UI を固めない）。</summary>
     public Task<IReadOnlyList<ShellNode>> GetChildrenAsync() => ShellTree.EnumerateChildrenAsync(ParsingName);
 
-    public System.Windows.Media.ImageSource? GetIcon() => Icon;
+    /// <summary>アイコンをバックグラウンドで取得する（<see cref="IconDeferred"/> のノード用）。</summary>
+    public Task<System.Windows.Media.ImageSource?> LoadIconAsync() => ShellTree.LoadIconAsync(ParsingName);
 }
 
 /// <summary>
@@ -76,7 +81,7 @@ public static class ShellTree
             if (string.IsNullOrEmpty(name)) continue;
             var item = CreateItem(name);
             if (item == null) continue;
-            var node = MakeNode(item, requireFolder: false); // ルートはコンテナ前提（FOLDER 判定不要）
+            var node = MakeNode(item, requireFolder: false, withIcon: true); // ルートはコンテナ前提（FOLDER 判定不要）
             if (node == null) continue;
             // フレンドリ名が解決できず "::{GUID}" / "{GUID}" の生 CLSID 表記になる項目
             // （例: 未設定の OneDrive）はツリーに出さない。
@@ -109,7 +114,28 @@ public static class ShellTree
         return Task.Run<IReadOnlyList<ShellNode>>(() =>
         {
             var item = CreateItem(parsingName);
-            return item == null ? Array.Empty<ShellNode>() : EnumerateFolders(item);
+            if (item == null) return Array.Empty<ShellNode>();
+            try { return EnumerateFolders(item); }
+            finally { Marshal.ReleaseComObject(item); }
+        });
+    }
+
+    /// <summary>列挙時にアイコンまで取得する子の数。これを超えた分は表示されるときに取得する。
+    /// アイコン取得は列挙時間の大半を占める（10 万件のフォルダーで 4 秒 → 0.6 秒）。通常の
+    /// フォルダーはこの件数に収まるので、従来どおり最初からアイコン付きで表示される。</summary>
+    internal const int EagerIconLimit = 256;
+
+    /// <summary>解析名から IShellItem を作り直してアイコンを取得する（別スレッド実行）。</summary>
+    internal static Task<System.Windows.Media.ImageSource?> LoadIconAsync(string? parsingName)
+    {
+        if (string.IsNullOrEmpty(parsingName))
+            return Task.FromResult<System.Windows.Media.ImageSource?>(null);
+        return Task.Run(() =>
+        {
+            var item = CreateItem(parsingName);
+            if (item == null) return null;
+            try { return ShellIcon.GetShared(item); }
+            finally { Marshal.ReleaseComObject(item); }
         });
     }
 
@@ -128,8 +154,17 @@ public static class ShellTree
 
             while (en.Next(1, out var item, out var fetched) == 0 && fetched == 1)
             {
-                var node = MakeNode(item, requireFolder: true);
-                if (node != null) result.Add(node);
+                try
+                {
+                    var node = MakeNode(item, requireFolder: true, withIcon: result.Count < EagerIconLimit);
+                    if (node != null) result.Add(node);
+                }
+                finally
+                {
+                    // 子が数万件あるフォルダーでは、解放を GC 任せにするとシェル項目（ネイティブ）が
+                    // 列挙の間ずっと溜まり続ける。1 件ごとに確実に解放する。
+                    Marshal.ReleaseComObject(item);
+                }
             }
         }
         catch
@@ -143,10 +178,20 @@ public static class ShellTree
         return result;
     }
 
-    private static ShellNode? MakeNode(IShellItem item, bool requireFolder)
+    private static ShellNode? MakeNode(IShellItem item, bool requireFolder, bool withIcon)
     {
         try
         {
+            // 属性は 1 回でまとめて取る（子の多いフォルダーでは 1 件あたりの COM 呼び出し数が効く）。
+            uint attr = 0;
+            if (requireFolder || !Viewer.Backend.ListingService.ShowHidden)
+                item.GetAttributes((uint)(ShellInterop.SFGAO.FOLDER | ShellInterop.SFGAO.HIDDEN), out attr);
+            bool isFolder = (attr & (uint)ShellInterop.SFGAO.FOLDER) != 0;
+
+            // フォルダーでない項目がツリーに出るのは圧縮ファイルだけ。圧縮ファイルを出さない設定なら
+            // 名前を調べるまでもなく除外できる。
+            if (requireFolder && !isFolder && !ShowArchivesInTree) return null;
+
             var fsPath = GetName(item, ShellInterop.SIGDN.FILESYSPATH); // 仮想なら null
             // 圧縮ファイルか（zip はシェルがフォルダー扱いするため拡張子で判定する）。
             bool isArchive = !string.IsNullOrEmpty(fsPath) && Viewer.Backend.FileTypes.IsArchive(fsPath!);
@@ -155,28 +200,26 @@ public static class ShellTree
             {
                 if (!ShowArchivesInTree) return null; // 設定 OFF なら zip 含め非表示
             }
-            else if (requireFolder)
+            else if (requireFolder && !isFolder)
             {
-                item.GetAttributes((uint)ShellInterop.SFGAO.FOLDER, out var attr);
-                if ((attr & (uint)ShellInterop.SFGAO.FOLDER) == 0) return null; // 圧縮以外のファイルは除外
+                return null; // 圧縮以外のファイルは除外
             }
 
             // 隠しフォルダーは設定「隠しファイルを表示」がOFFなら除外（一覧の ShouldSkip と一致）。
-            if (!Viewer.Backend.ListingService.ShowHidden)
-            {
-                item.GetAttributes((uint)ShellInterop.SFGAO.HIDDEN, out var hattr);
-                if ((hattr & (uint)ShellInterop.SFGAO.HIDDEN) != 0) return null;
-            }
+            if (!Viewer.Backend.ListingService.ShowHidden && (attr & (uint)ShellInterop.SFGAO.HIDDEN) != 0)
+                return null;
 
             var name = GetName(item, ShellInterop.SIGDN.NORMALDISPLAY) ?? "";
             var parsing = GetName(item, ShellInterop.SIGDN.DESKTOPABSOLUTEPARSING); // 再生成用
-            var icon = ShellIcon.Get(item); // この時点（列挙スレッド）で取得＆凍結
+            // 実フォルダーでは解析名＝パス。同じ文字列を 2 本持たない（子が多いときのメモリ節約）。
+            if (parsing != null && parsing == fsPath) parsing = fsPath;
+            var icon = withIcon ? ShellIcon.GetShared(item) : null; // 取得＆凍結（列挙スレッド）
 
             // 圧縮ファイルは葉ノード（ツリー内では展開せず、選択で一覧に中身を展開する）。
             // フォルダーは SFGAO_HASSUBFOLDER がネットワーク等で UI をブロックするため一律
             // 「展開可能」と仮定し、実際の子は展開時に遅延列挙する（仕様 §1.2）。
             return new ShellNode(name, fsPath, parsing,
-                hasChildren: !isArchive, icon, isArchive: isArchive);
+                hasChildren: !isArchive, icon, isArchive: isArchive, iconDeferred: !withIcon);
         }
         catch
         {

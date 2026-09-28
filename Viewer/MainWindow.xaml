@@ -32,15 +32,20 @@
 
         <!-- フォルダーツリー（シェル名前空間, 仕様 §1.2 / C.6）。
              将来シェル名前空間（PC/ライブラリ/ネットワーク）へ拡張（仕様 §1.2）。 -->
+        <!-- UI 仮想化：画面に見えている行だけ TreeViewItem を作る。子が数万件あるフォルダー
+             （%TEMP% 等）を展開しても、レイアウトとメモリが件数に比例して膨らまない。
+             仮想化にはデータバインド（ItemsSource）が必須なので、行は ShellTreeItem にバインドする。 -->
         <TreeView x:Name="FolderTree"
                   Grid.Column="0"
                   Background="#F0EEE6" Foreground="#2B2A27" BorderThickness="0"
                   Padding="0,4,0,0"
+                  VirtualizingPanel.IsVirtualizing="True"
+                  VirtualizingPanel.VirtualizationMode="Standard"
                   SelectedItemChanged="FolderTree_SelectedItemChanged"
-                  TreeViewItem.Expanded="FolderTree_Expanded"
                   PreviewMouseDown="FolderTree_PreviewMouseDown"
                   PreviewMouseRightButtonDown="FolderTree_PreviewMouseRightButtonDown">
             <TreeView.Resources>
+                <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
                 <!-- フォーカスが無いとき（一覧移動でプログラム選択された等）の選択色を、
                      クリック選択時と同じハイライト色にする（既定の薄いグレーだと背景と紛らわしいため）。 -->
                 <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}"
@@ -51,8 +56,31 @@
                     <Setter Property="Foreground" Value="#2B2A27" />
                     <!-- 各アイテムの上下に余白（≒1/4ライン）を入れて隙間を開ける -->
                     <Setter Property="Padding" Value="2,2,2,2" />
+                    <!-- 展開・選択の状態は ShellTreeItem 側に持つ（行は画面外に出ると破棄されるため） -->
+                    <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+                    <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />
+                    <Style.Triggers>
+                        <!-- 「読み込み中…」の行は選択もフォーカスもできない -->
+                        <DataTrigger Binding="{Binding IsPlaceholder}" Value="True">
+                            <Setter Property="IsEnabled" Value="False" />
+                            <Setter Property="Focusable" Value="False" />
+                        </DataTrigger>
+                    </Style.Triggers>
                 </Style>
             </TreeView.Resources>
+            <TreeView.ItemTemplate>
+                <!-- ツリーノードの見出し：シェルアイコン＋表示名（全ノードでアイコン表示・仕様 §1.2） -->
+                <HierarchicalDataTemplate ItemsSource="{Binding Children}">
+                    <StackPanel Orientation="Horizontal">
+                        <Image Source="{Binding Icon}" Width="16" Height="16"
+                               Margin="0,0,6,0"
+                               SnapsToDevicePixels="True"
+                               VerticalAlignment="Center"
+                               Visibility="{Binding HasIconSlot, Converter={StaticResource BoolToVisibility}}" />
+                        <TextBlock Text="{Binding DisplayName}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </HierarchicalDataTemplate>
+            </TreeView.ItemTemplate>
         </TreeView>
 
         <!-- ペイン境界：1px の細線（表示）＋透明の 5px グラブ領域（リサイズ）を同じ列に重ねる -->

@@ -19,7 +19,6 @@ public partial class MainWindow : Window
 {
     private const string AppHost = "https://app.viewer";
     private const string FileHost = "file.viewer"; // 画像配信用の仮想ホスト
-    private const string Dummy = "__dummy__";
 
     private string _webAssetsPath = "";
     private CoreWebView2Environment? _env;
@@ -100,6 +99,11 @@ public partial class MainWindow : Window
     private SettingsWindow? _settingsWindow;
 
     private bool _suppressTreeNavigate; // ツリー選択をプログラムから行う間、navigate 再発火を抑止
+    private IReadOnlyList<ShellTreeItem> _treeRoots = Array.Empty<ShellTreeItem>();
+    // ツリーで選択中の行。ツリーは UI 仮想化しており、選択行が画面外に出て戻ると TreeView が
+    // 同じ行の選択を通知し直すため、「本当に選択が変わったか」の判定にこちらを使う。
+    private ShellTreeItem? _selectedTreeItem;
+    private int _treeSyncSeq; // SelectInTree の世代（後から始まった同期を優先する）
 
     private AppSettings _settings = new();
 
@@ -2082,16 +2086,10 @@ public partial class MainWindow : Window
     // ---- シェル名前空間ツリー（仕様 §1.2 / C.6） ----
     private void BuildShellTree()
     {
-        FolderTree.Items.Clear();
-        foreach (var node in ShellTree.GetRoots())
-            FolderTree.Items.Add(CreateShellNode(node));
-    }
-
-    private TreeViewItem CreateShellNode(ShellNode node)
-    {
-        var item = new TreeViewItem { Header = MakeTreeHeader(node), Tag = node };
-        if (node.HasChildren) item.Items.Add(Dummy); // 遅延展開用ダミー
-        return item;
+        _treeSyncSeq++; // 作り直し前のツリーに対する同期は無効
+        _selectedTreeItem = null;
+        _treeRoots = ShellTree.GetRoots().Select(n => new ShellTreeItem(n, null)).ToList();
+        FolderTree.ItemsSource = _treeRoots;
     }
 
     // 「PC」（マイコンピューター）の解析名 CLSID。ドライブの親としてツリー同期の起点に使う。
@@ -2101,12 +2099,13 @@ public partial class MainWindow : Window
     // PC ルートから祖先チェーン（ドライブ直下→目的）を辿り、必要に応じて子を読み込み・展開して選択。
     private async Task SelectInTree(string targetPath)
     {
+        var seq = ++_treeSyncSeq;
         try
         {
             if (string.IsNullOrEmpty(targetPath) || !Directory.Exists(targetPath)) return;
 
             // 既に目的パスが選択済みなら何もしない（ループ防止・無駄回避）。
-            if (FolderTree.SelectedItem is TreeViewItem sel && sel.Tag is ShellNode selNode
+            if (_selectedTreeItem?.Node is { } selNode
                 && PathEquals(selNode.FileSystemPath, targetPath)) return;
 
             // ドライブ直下 .. 目的フォルダー の祖先チェーン。
@@ -2114,79 +2113,100 @@ public partial class MainWindow : Window
             for (var d = new DirectoryInfo(targetPath); d != null; d = d.Parent) chain.Add(d.FullName);
             chain.Reverse();
 
-            var pc = FolderTree.Items.OfType<TreeViewItem>().FirstOrDefault(i =>
-                i.Tag is ShellNode n && (n.ParsingName ?? "").Contains(ThisPcClsid, StringComparison.OrdinalIgnoreCase));
+            var pc = _treeRoots.FirstOrDefault(i =>
+                (i.Node?.ParsingName ?? "").Contains(ThisPcClsid, StringComparison.OrdinalIgnoreCase));
             if (pc == null) return;
 
             var current = pc;
             foreach (var seg in chain)
             {
-                await EnsureChildrenLoaded(current);
-                var child = current.Items.OfType<TreeViewItem>().FirstOrDefault(i =>
-                    i.Tag is ShellNode n && PathEquals(n.FileSystemPath, seg));
+                // 列挙はバックグラウンド。待っている間に別のフォルダーへ移動していたら、そちらに譲る。
+                var children = await current.EnsureChildrenLoadedAsync();
+                if (seq != _treeSyncSeq) return;
+                current.IsExpanded = true;
+                var child = children.FirstOrDefault(i => PathEquals(i.Node?.FileSystemPath, seg));
                 if (child == null) return; // 見つからなければ諦める
                 current = child;
             }
 
             _suppressTreeNavigate = true;
-            try { current.IsSelected = true; current.BringIntoView(); }
+            try
+            {
+                // 目的の行は画面外で仮想化されている（TreeViewItem が無い）ことがあるので、
+                // 先に行を生成してから選択する。
+                var container = RealizeTreeContainer(current);
+                SetSelectedTreeItem(current);
+                current.IsSelected = true;
+                container?.BringIntoView();
+            }
             finally { _suppressTreeNavigate = false; }
         }
         catch { /* 同期失敗は無視 */ }
     }
 
-    // ツリーノードの子を（未読込なら）読み込んでから展開する。
-    private async Task EnsureChildrenLoaded(TreeViewItem item)
+    // 選択中の行を差し替える。前の行が画面外（TreeViewItem 破棄済み）だと TreeView からは選択解除
+    // が届かないので、ここで確実に落とす（残すと、その行が画面に戻ったときに選択が復活する）。
+    private void SetSelectedTreeItem(ShellTreeItem item)
     {
-        if (item.Tag is not ShellNode node) return;
-        if (item.Items.Count == 1 && item.Items[0] as string == Dummy)
+        var old = _selectedTreeItem;
+        _selectedTreeItem = item;
+        if (old != null && !ReferenceEquals(old, item)) old.IsSelected = false;
+    }
+
+    // ルートから item までの TreeViewItem を順に生成して返す。祖先は展開済みであること。
+    private TreeViewItem? RealizeTreeContainer(ShellTreeItem item)
+    {
+        var path = new List<ShellTreeItem>();
+        for (ShellTreeItem? n = item; n != null; n = n.Parent) path.Add(n);
+        path.Reverse();
+
+        ItemsControl parent = FolderTree;
+        TreeViewItem? container = null;
+        foreach (var step in path)
         {
-            item.Items.Clear();
-            var children = await node.GetChildrenAsync();
-            foreach (var c in children) item.Items.Add(CreateShellNode(c));
+            container = RealizeTreeContainer(parent, step);
+            if (container == null) return null;
+            parent = container;
         }
-        item.IsExpanded = true;
+        return container;
+    }
+
+    private static TreeViewItem? RealizeTreeContainer(ItemsControl parent, ShellTreeItem item)
+    {
+        if (parent.ItemContainerGenerator.ContainerFromItem(item) is TreeViewItem ready) return ready;
+
+        // 展開した直後でまだレイアウトされていない場合は、レイアウトすれば生成される。
+        parent.ApplyTemplate();
+        parent.UpdateLayout();
+        if (parent.ItemContainerGenerator.ContainerFromItem(item) is TreeViewItem laidOut) return laidOut;
+
+        // 画面外で仮想化されている。その位置までスクロールさせて生成する。
+        var index = parent.Items.IndexOf(item);
+        if (index < 0 || FindItemsHost(parent) is not { } host) return null;
+        host.BringIndexIntoViewPublic(index);
+        return parent.ItemContainerGenerator.ContainerFromIndex(index) as TreeViewItem;
+    }
+
+    // ItemsControl（TreeView / TreeViewItem）が子を並べているパネル。
+    private static VirtualizingStackPanel? FindItemsHost(DependencyObject parent)
+    {
+        for (int i = 0, n = VisualTreeHelper.GetChildrenCount(parent); i < n; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is ItemsPresenter presenter)
+            {
+                presenter.ApplyTemplate();
+                return VisualTreeHelper.GetChildrenCount(presenter) > 0
+                    ? VisualTreeHelper.GetChild(presenter, 0) as VirtualizingStackPanel
+                    : null;
+            }
+            if (FindItemsHost(child) is { } found) return found;
+        }
+        return null;
     }
 
     private static bool PathEquals(string? a, string b)
         => !string.IsNullOrEmpty(a) && string.Equals(a!.TrimEnd('\\'), b.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
-
-    // ツリーノードの見出し：シェルアイコン＋表示名（全ノードでアイコン表示・仕様 §1.2）。
-    private static StackPanel MakeTreeHeader(ShellNode node)
-    {
-        var sp = new StackPanel { Orientation = Orientation.Horizontal };
-        var icon = node.GetIcon();
-        if (icon != null)
-        {
-            sp.Children.Add(new Image
-            {
-                Source = icon, Width = 16, Height = 16,
-                Margin = new Thickness(0, 0, 6, 0),
-                SnapsToDevicePixels = true,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-        }
-        sp.Children.Add(new TextBlock { Text = node.DisplayName, VerticalAlignment = VerticalAlignment.Center });
-        return sp;
-    }
-
-    private async void FolderTree_Expanded(object sender, RoutedEventArgs e)
-    {
-        if (e.OriginalSource is not TreeViewItem item) return;
-        if (item.Items.Count != 1 || item.Items[0] as string != Dummy) return; // 展開済みは無視
-        if (item.Tag is not ShellNode node) return;
-
-        // 列挙はバックグラウンド（ネットワーク等でも UI を固めない）。待機中は「読み込み中…」を表示。
-        item.Items.Clear();
-        item.Items.Add(new TreeViewItem { Header = "読み込み中…", IsEnabled = false, Focusable = false });
-        try
-        {
-            var children = await node.GetChildrenAsync();
-            item.Items.Clear();
-            foreach (var child in children) item.Items.Add(CreateShellNode(child));
-        }
-        catch { item.Items.Clear(); }
-    }
 
     // Ctrl+左クリック（既定）でツリーのフォルダを新しいタブで開く。割当はショートカット設定
     // （カタログ tree.open_new_tab）から解決するので、設定で変更すればここも従う。
@@ -2196,7 +2216,7 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(want) || MouseStringFromButton(e.ChangedButton) != want) return;
 
         var tvi = FindAncestorTreeViewItem(e.OriginalSource as DependencyObject);
-        if (tvi?.Tag is not ShellNode node) return;
+        if ((tvi?.DataContext as ShellTreeItem)?.Node is not { } node) return;
         var path = node.FileSystemPath;
         // フォルダー、または圧縮ファイルのノードを新しいタブで開く。
         var ok = !string.IsNullOrEmpty(path) &&
@@ -2211,7 +2231,7 @@ public partial class MainWindow : Window
     private void FolderTree_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
     {
         var tvi = FindAncestorTreeViewItem(e.OriginalSource as DependencyObject);
-        if (tvi?.Tag is not ShellNode node) return; // ノード外なら何もしない
+        if ((tvi?.DataContext as ShellTreeItem)?.Node is not { } node) return; // ノード外なら何もしない
 
         var path = node.FileSystemPath;
         var canOpen = !string.IsNullOrEmpty(path) &&
@@ -2272,8 +2292,11 @@ public partial class MainWindow : Window
 
     private async void FolderTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
+        if (e.NewValue is not ShellTreeItem item || item.Node is not { } node) return;
+        // 選択中の行が画面外に出て戻った（TreeViewItem が作り直された）だけなら、選択は変わっていない。
+        if (ReferenceEquals(item, _selectedTreeItem)) return;
+        SetSelectedTreeItem(item);
         if (_suppressTreeNavigate) return; // プログラムからの選択（一覧→ツリー同期）では一覧を動かさない
-        if (e.NewValue is not TreeViewItem item || item.Tag is not ShellNode node) return;
 
         // 圧縮ファイルは一覧で「書庫展開」する（フォルダー遷移ではない）。
         if (node.IsArchive && !string.IsNullOrEmpty(node.FileSystemPath))

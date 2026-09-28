@@ -19,6 +19,29 @@ internal static class ShellInterop
         string pszPath, IntPtr pbc, ref Guid riid,
         [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
 
+    // IShellItem 等から絶対 PIDL を得る（解放は Marshal.FreeCoTaskMem）。
+    [DllImport("shell32.dll", PreserveSig = true)]
+    public static extern int SHGetIDListFromObject(
+        [MarshalAs(UnmanagedType.IUnknown)] object punk, out IntPtr ppidl);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct SHFILEINFO
+    {
+        public IntPtr hIcon;
+        public int iIcon;
+        public uint dwAttributes;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szDisplayName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string szTypeName;
+    }
+
+    public const uint SHGFI_SMALLICON = 0x000000001;
+    public const uint SHGFI_PIDL = 0x000000008;
+    public const uint SHGFI_SYSICONINDEX = 0x000004000;
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SHGetFileInfo(
+        IntPtr pidl, uint dwFileAttributes, ref SHFILEINFO psfi, uint cbSizeFileInfo, uint uFlags);
+
     [Flags]
     public enum SFGAO : uint
     {

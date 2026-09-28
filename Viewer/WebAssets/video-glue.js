@@ -79,7 +79,9 @@
   // 動画本体の配信 URL（t 無し＝ホストが Range 対応でストリーミング配信する）。
   function srcUrl(p) { return 'https://file.viewer/raw?p=' + encodeURIComponent(p); }
 
-  function load(path, paths) {
+  // quiet=true は連続再生による自動切り替え用：コントローラーを表示しない
+  // （隠れていれば隠れたまま、表示中ならそのままタイマーに任せる）。
+  function load(path, paths, quiet) {
     if (Array.isArray(paths)) playlist = paths;
     current = { path };
     errBox.classList.add('hidden');
@@ -89,7 +91,7 @@
     setPreviewSrc(srcUrl(path));
     seekBuffered.style.width = '0%';
     updateProgress();
-    revealUi();
+    if (!quiet) revealUi();
     invoke('set_video_title', { title: baseName(path) }).catch(() => {});
     refreshOverlayIfVisible();
   }
@@ -158,7 +160,12 @@
   window.addEventListener('mousemove', revealUi);
   controls.addEventListener('mouseenter', () => { overControls = true; });
   controls.addEventListener('mouseleave', () => { overControls = false; });
-  vid.addEventListener('pause', revealUi);
+  // 一時停止したらコントローラーを出す。ただし終端到達に伴う pause（ended の直前に発生）は、
+  // 連続再生や A-B リピートですぐ再生が続くので無視する（続きが無い場合は ended 側で表示する）。
+  vid.addEventListener('pause', () => {
+    if (vid.ended && (contOn || abActive())) return;
+    revealUi();
+  });
   detailBtn.addEventListener('click', toggleOverlay);
 
   // ---- 再生モード（ループ / 連続再生 の独立した 2 つの On/Off トグル）----
@@ -204,7 +211,7 @@
       vid.play().catch(() => {});
       return true;
     }
-    load(next);
+    load(next, undefined, true); // 自動切り替えではコントローラーを出さない
     vid.play().catch(() => {});
     return true;
   }
@@ -281,7 +288,8 @@
   // ループ On / 連続 Off は <video>.loop が効くので ended は発生しない。
   vid.addEventListener('ended', () => {
     if (abActive()) { vid.currentTime = abA; vid.play().catch(() => {}); return; }
-    if (contOn) playNextInList(loopOn);
+    // 連続再生で次が無い（末尾で停止）ときは、通常の一時停止と同じくコントローラーを出す。
+    if (contOn && !playNextInList(loopOn)) revealUi();
   });
 
   // ▼ マーカーのドラッグ。A/B は互いを追い越せない（最小間隔を保つ）。

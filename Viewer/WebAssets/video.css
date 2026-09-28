@@ -33,6 +33,16 @@ body { display: flex; flex-direction: row; }
   object-fit: contain;
   outline: none;
 }
+/* 動画切り替え中の静止フレーム。<video> と同じ枠・同じフィット方法で真上に重ねる。 */
+.stage .freeze {
+  position: absolute;
+  left: 0; top: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+.stage .freeze.hidden { display: none; }
 /* コントロール非表示中は動画上のカーソルも隠す（再生中の没入感。動くと戻る） */
 .stage.idle { cursor: none; }
 

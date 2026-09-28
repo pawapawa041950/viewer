@@ -83,11 +83,13 @@
   // （隠れていれば隠れたまま、表示中ならそのままタイマーに任せる）。
   function load(path, paths, quiet) {
     if (Array.isArray(paths)) playlist = paths;
+    holdFrame(path); // src を差し替える前に、切り替え中に見せる静止フレームを用意する
     current = { path };
     errBox.classList.add('hidden');
     vid.classList.remove('hidden');
     clearAb(); // A-B 区間は動画ごとの情報なので切替時に解除（ループ設定は維持）
     vid.src = srcUrl(path);
+    armFrameRelease();
     setPreviewSrc(srcUrl(path));
     seekBuffered.style.width = '0%';
     updateProgress();
@@ -96,9 +98,82 @@
     refreshOverlayIfVisible();
   }
 
+  // ---- 切り替え時のフラッシュ対策（静止フレーム＋次の動画の先読み） ----
+  // <video> の src を差し替えると、新しい動画の最初のフレームが出るまで背景の黒が見える。
+  // その間だけ canvas に静止フレームを描いて重ね、最初のフレームが表示されたら外す。
+  // 先読み済みなら「次の動画の最初のフレーム」、無ければ「今の動画の最後のフレーム」を使う。
+  // canvas は表示のみ（ピクセルを読み出さない）なので、別オリジンの動画でも描ける。
+  const freezeEl = document.getElementById('freeze');
+  const freezeCtx = freezeEl.getContext('2d');
+  const FREEZE_MAX_SIDE = 3840;   // canvas の長辺上限(px)。8K 等でメモリを使いすぎないため
+  const FREEZE_TIMEOUT_MS = 4000; // 読み込みが極端に遅い・失敗した場合に静止画が残り続けないよう外す
+  let freezeSeq = 0, freezeTimer = null;
+  function samePath(a, b) { return !!a && !!b && a.toLowerCase() === b.toLowerCase(); }
+  function holdFrame(nextPath) {
+    let src = null;
+    if (samePath(preloadPath, nextPath) && nextVid.readyState >= 2 && nextVid.videoWidth) src = nextVid;
+    else if (current && vid.readyState >= 2 && vid.videoWidth) src = vid;
+    if (!src) return;
+    const vw = src.videoWidth, vh = src.videoHeight;
+    const k = Math.min(1, FREEZE_MAX_SIDE / Math.max(vw, vh));
+    const w = Math.max(1, Math.round(vw * k)), h = Math.max(1, Math.round(vh * k));
+    try {
+      if (freezeEl.width !== w || freezeEl.height !== h) { freezeEl.width = w; freezeEl.height = h; }
+      freezeCtx.drawImage(src, 0, 0, w, h);
+    } catch (e) { return; }
+    freezeEl.classList.remove('hidden');
+  }
+  function releaseFrame() {
+    freezeSeq++;
+    clearTimeout(freezeTimer);
+    freezeEl.classList.add('hidden');
+  }
+  // 新しい動画の最初のフレームが画面に出たら静止フレームを外す（src 差し替えの直後に呼ぶ）。
+  function armFrameRelease() {
+    if (freezeEl.classList.contains('hidden')) return;
+    const my = ++freezeSeq;
+    const done = () => { if (my === freezeSeq) releaseFrame(); };
+    if (typeof vid.requestVideoFrameCallback === 'function') vid.requestVideoFrameCallback(done);
+    // requestVideoFrameCallback が来ない環境向けの保険：データ到着から少し待って外す
+    vid.addEventListener('loadeddata', () => setTimeout(done, 250), { once: true });
+    clearTimeout(freezeTimer);
+    freezeTimer = setTimeout(done, FREEZE_TIMEOUT_MS);
+  }
+
+  // 連続再生中は、終わりが近づいたら次の動画を裏で読み込んでおく（切り替えの待ちを短くする）。
+  // 再生中の動画の読み込みと競合しないよう、残り PRELOAD_LEAD_SEC 秒を切ってから始める。
+  const nextVid = document.createElement('video');
+  nextVid.muted = true;
+  nextVid.preload = 'auto';
+  nextVid.playsInline = true;
+  const PRELOAD_LEAD_SEC = 10;
+  let preloadPath = null;
+  function clearPreload() {
+    if (!preloadPath) return;
+    preloadPath = null;
+    nextVid.removeAttribute('src');
+    nextVid.load();
+  }
+  function updatePreload() {
+    if (!contOn || !current || abActive()) { clearPreload(); return; }
+    const d = vid.duration;
+    if (!isFinite(d) || d <= 0 || d - vid.currentTime > PRELOAD_LEAD_SEC) return;
+    const next = nextInList(loopOn);
+    if (!next || samePath(next, current.path)) { clearPreload(); return; }
+    if (samePath(preloadPath, next)) return;
+    preloadPath = next;
+    nextVid.src = srcUrl(next);
+  }
+  vid.addEventListener('timeupdate', updatePreload);
+  // 本体側が読み込めたら、同じ動画を指している先読みは役目を終えたので解放する。
+  vid.addEventListener('loadeddata', () => {
+    if (current && samePath(preloadPath, current.path)) clearPreload();
+  });
+
   // 再生できない形式（MKV 等）は既定アプリへのフォールバックを出す。
   vid.addEventListener('error', () => {
     if (!current) return;
+    releaseFrame();
     errBox.classList.remove('hidden');
   });
   openExternal.addEventListener('click', () => {
@@ -193,17 +268,21 @@
 
   // 連続再生：一覧の並び順で次の動画を再生する。
   // wrap=true なら末尾の次は先頭へ戻る（ループ On）。false なら末尾で終わり（何もしない）。
-  function playNextInList(wrap) {
-    if (playlist.length === 0) return false;
+  function nextInList(wrap) {
+    if (playlist.length === 0) return null;
     const cur = current ? current.path : null;
-    let idx = cur ? playlist.findIndex((p) => p.toLowerCase() === cur.toLowerCase()) : -1;
+    const idx = cur ? playlist.findIndex((p) => p.toLowerCase() === cur.toLowerCase()) : -1;
     let nextIdx = idx + 1; // 見つからない場合(-1)は先頭から
     if (nextIdx >= playlist.length) {
-      if (!wrap) return false;
+      if (!wrap) return null;
       nextIdx = 0;
     }
-    const next = playlist[nextIdx];
+    return playlist[nextIdx] || null;
+  }
+  function playNextInList(wrap) {
+    const next = nextInList(wrap);
     if (!next) return false;
+    const cur = current ? current.path : null;
     if (cur && next.toLowerCase() === cur.toLowerCase()) {
       // 一覧に 1 本しかない場合：ループ On なら頭出しして再生、Off なら停止
       if (!wrap) return false;

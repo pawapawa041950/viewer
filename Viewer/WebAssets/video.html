@@ -10,6 +10,8 @@
   <!-- 画像ウィンドウ踏襲：中央にコンテンツ、右側に開閉可能な詳細ペイン（resizer で幅変更） -->
   <div id="stage" class="stage">
     <video id="vid" autoplay></video>
+    <!-- 動画切り替え時に黒画面が挟まらないよう、切り替えの間だけ静止フレームを重ねる -->
+    <canvas id="freeze" class="freeze hidden"></canvas>
     <div id="errBox" class="err hidden">
       <div>この形式はアプリ内で再生できません</div>
       <button id="openExternal">既定のアプリで開く</button>

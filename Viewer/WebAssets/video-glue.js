@@ -84,6 +84,9 @@
   function load(path, paths, quiet) {
     if (Array.isArray(paths)) playlist = paths;
     holdFrame(path); // src を差し替える前に、切り替え中に見せる静止フレームを用意する
+    // 先読みしていたのと別の動画へ移る場合（前の動画へ戻る・一覧から別の動画を開く等）は、
+    // 使われない先読みをその場で解放する。
+    if (!samePath(preloadPath, path)) clearPreload();
     current = { path };
     errBox.classList.add('hidden');
     vid.classList.remove('hidden');
@@ -107,12 +110,14 @@
   const freezeCtx = freezeEl.getContext('2d');
   const FREEZE_MAX_SIDE = 3840;   // canvas の長辺上限(px)。8K 等でメモリを使いすぎないため
   const FREEZE_TIMEOUT_MS = 4000; // 読み込みが極端に遅い・失敗した場合に静止画が残り続けないよう外す
-  let freezeSeq = 0, freezeTimer = null;
+  let freezeSeq = 0, freezeTimer = null, freezeLateTimer = null, freezeVfc = 0;
   function samePath(a, b) { return !!a && !!b && a.toLowerCase() === b.toLowerCase(); }
   function holdFrame(nextPath) {
     let src = null;
     if (samePath(preloadPath, nextPath) && nextVid.readyState >= 2 && nextVid.videoWidth) src = nextVid;
     else if (current && vid.readyState >= 2 && vid.videoWidth) src = vid;
+    // 描ける絵が無い場合（初回・連打で読み込み途中・エラー後）は何もしない。
+    // 既に静止フレームを表示中なら、それをそのまま見せ続ける。
     if (!src) return;
     const vw = src.videoWidth, vh = src.videoHeight;
     const k = Math.min(1, FREEZE_MAX_SIDE / Math.max(vw, vh));
@@ -123,22 +128,38 @@
     } catch (e) { return; }
     freezeEl.classList.remove('hidden');
   }
-  function releaseFrame() {
+  // 解除待ち（タイマー・フレーム通知）をすべて取り消す。切り替えの連打で溜まらないようにする。
+  function cancelFrameWaits() {
     freezeSeq++;
-    clearTimeout(freezeTimer);
+    clearTimeout(freezeTimer); freezeTimer = null;
+    clearTimeout(freezeLateTimer); freezeLateTimer = null;
+    if (freezeVfc && typeof vid.cancelVideoFrameCallback === 'function') vid.cancelVideoFrameCallback(freezeVfc);
+    freezeVfc = 0;
+  }
+  function releaseFrame() {
+    cancelFrameWaits();
+    if (freezeEl.classList.contains('hidden')) return;
     freezeEl.classList.add('hidden');
+    // 非表示でも canvas は描画バッファ（4K で約 33MB）を持ち続けるので、サイズ 0 にして手放す。
+    freezeEl.width = 0;
+    freezeEl.height = 0;
   }
   // 新しい動画の最初のフレームが画面に出たら静止フレームを外す（src 差し替えの直後に呼ぶ）。
   function armFrameRelease() {
+    cancelFrameWaits();
     if (freezeEl.classList.contains('hidden')) return;
-    const my = ++freezeSeq;
+    const my = freezeSeq;
     const done = () => { if (my === freezeSeq) releaseFrame(); };
-    if (typeof vid.requestVideoFrameCallback === 'function') vid.requestVideoFrameCallback(done);
-    // requestVideoFrameCallback が来ない環境向けの保険：データ到着から少し待って外す
-    vid.addEventListener('loadeddata', () => setTimeout(done, 250), { once: true });
-    clearTimeout(freezeTimer);
+    if (typeof vid.requestVideoFrameCallback === 'function') freezeVfc = vid.requestVideoFrameCallback(done);
     freezeTimer = setTimeout(done, FREEZE_TIMEOUT_MS);
   }
+  // requestVideoFrameCallback が来ない環境向けの保険：データ到着から少し待って外す。
+  vid.addEventListener('loadeddata', () => {
+    if (freezeEl.classList.contains('hidden')) return;
+    const my = freezeSeq;
+    clearTimeout(freezeLateTimer);
+    freezeLateTimer = setTimeout(() => { if (my === freezeSeq) releaseFrame(); }, 250);
+  });
 
   // 連続再生中は、終わりが近づいたら次の動画を裏で読み込んでおく（切り替えの待ちを短くする）。
   // 再生中の動画の読み込みと競合しないよう、残り PRELOAD_LEAD_SEC 秒を切ってから始める。
@@ -154,15 +175,17 @@
     nextVid.removeAttribute('src');
     nextVid.load();
   }
+  // 先読みは常に「今の再生モードと一覧で、次に自動再生される 1 本」だけを持つ。
+  // 連続再生 Off・A-B リピート中・次が無い・次が変わった（並べ替え等）ときは解放する。
   function updatePreload() {
-    if (!contOn || !current || abActive()) { clearPreload(); return; }
+    const next = (contOn && current && !abActive()) ? nextInList(loopOn) : null;
+    const want = (next && !samePath(next, current.path)) ? next : null;
+    if (!samePath(preloadPath, want)) clearPreload();
+    if (!want || preloadPath) return;
     const d = vid.duration;
     if (!isFinite(d) || d <= 0 || d - vid.currentTime > PRELOAD_LEAD_SEC) return;
-    const next = nextInList(loopOn);
-    if (!next || samePath(next, current.path)) { clearPreload(); return; }
-    if (samePath(preloadPath, next)) return;
-    preloadPath = next;
-    nextVid.src = srcUrl(next);
+    preloadPath = want;
+    nextVid.src = srcUrl(want);
   }
   vid.addEventListener('timeupdate', updatePreload);
   // 本体側が読み込めたら、同じ動画を指している先読みは役目を終えたので解放する。
@@ -174,6 +197,7 @@
   vid.addEventListener('error', () => {
     if (!current) return;
     releaseFrame();
+    clearPreload();
     errBox.classList.remove('hidden');
   });
   openExternal.addEventListener('click', () => {
@@ -254,6 +278,7 @@
     vid.loop = loopOn && !contOn;
     loopBtn.classList.toggle('active', loopOn);
     contBtn.classList.toggle('active', contOn);
+    updatePreload(); // 一時停止中でも、モード変更で不要になった先読みをすぐ解放する
   }
   function toggleLoop() {
     setPlayMode(!loopOn, contOn);
@@ -713,7 +738,7 @@
     // 一覧のソート変更・フォルダー更新に連続再生のプレイリストを追従させる。
     ev.listen('video_list_changed', (e) => {
       const p = e && e.payload;
-      if (p && Array.isArray(p.paths)) playlist = p.paths;
+      if (p && Array.isArray(p.paths)) { playlist = p.paths; updatePreload(); }
     });
   }
 

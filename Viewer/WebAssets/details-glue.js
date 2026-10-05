@@ -337,30 +337,87 @@
         return '<lora:' + name.replace(/[_\s]+/g, ' ').trim() + '>';
       }
     }
-    while (tag.startsWith('(') && tag.endsWith(')')) tag = tag.slice(1, -1).trim();
-    const weightMatch = tag.match(/^(.+?)\s*:\s*-?\d*\.?\d+\s*$/);
-    if (weightMatch && weightMatch[1].trim()) tag = weightMatch[1].trim();
+    tag = stripWrappers(tag);
     tag = tag.replace(/[_\s]+/g, ' ').trim();
     return tag;
   }
 
-  // タグの区切り：カンマに加えて改行も区切りとする（行末にカンマが無いプロンプトで、
-  // 次の行の先頭タグとつながってしまうのを防ぐ）。<lora:...> 等の拡張記法は前後にカンマが
-  // 無くても独立したタグとして切り出す。複数シーンの区切り見出し行（"── ... ──"）はタグにしない。
-  const EXT_TAG_RE_SPLIT = /(<[a-z_]+:[^<>]*>)/i; // 捕捉グループ付き＝split 結果に区切り自身も残る
-  const EXT_TAG_RE_TEST = /^<[a-z_]+:[^<>]*>$/i;
+  // 強調・重みの外装を外して素のタグ名にする：
+  //   (tag) / ((tag))   A1111 の強調       {tag} / {{{{tag}}}}  NAI の強調
+  //   [tag] / [[tag]]   NAI の弱体         (tag:1.2)            A1111 の重み指定
+  // 何重に重なっていても、外側から対になっている間は剥がす。
+  const WRAP_PAIRS = { '(': ')', '{': '}', '[': ']' };
+  function stripWrappers(tag) {
+    for (;;) {
+      tag = tag.trim();
+      const close = WRAP_PAIRS[tag[0]];
+      if (close && tag.length >= 2 && tag.endsWith(close)) { tag = tag.slice(1, -1); continue; }
+      const weightMatch = tag.match(/^(.+?)\s*:\s*-?\d*\.?\d+\s*$/);
+      if (weightMatch && weightMatch[1].trim()) { tag = weightMatch[1]; continue; }
+      return tag.trim();
+    }
+  }
+
+  // ---- タグの切り出し ----
+  // 区切りはカンマと改行（行末にカンマが無いプロンプトで、次の行の先頭タグとつながるのを防ぐ）。
+  // それに加えて、次の「ひとかたまり」は前後にカンマが無くても独立したタグとして切り出す。
+  //   <lora:...> 等の拡張記法（< の直後が「英字:」のもの）
+  //   (～:1.2) の重み指定（単なる丸括弧はタグ名の一部に使われるので対象外）
+  //   {～} / [～] の NAI 強調・弱体（{{{{masterpiece}}}} のような重ねも 1 かたまり）
+  // 括弧は文字単位で対応を数えて閉じ位置を探すので、入れ子があっても壊れない。
+  // 複数シーンの区切り見出し行（"── ... ──"）はタグにしない。
+  const GROUP_CLOSER = { '(': ')', '{': '}', '[': ']', '<': '>' };
+  function findGroupClose(text, start) {
+    const open = text[start], close = GROUP_CLOSER[open];
+    let depth = 0;
+    for (let j = start; j < text.length; j++) {
+      const c = text[j];
+      if (c === open) depth++;
+      else if (c === close && --depth === 0) return j;
+    }
+    return -1;
+  }
+  function isGroupToken(seg) {
+    switch (seg[0]) {
+      case '<': return /^<[a-z_]+:/i.test(seg);
+      case '(': return /:\s*-?\d*\.?\d+\s*\)$/.test(seg);
+      default: return true; // { } / [ ]
+    }
+  }
+  // 文字列を「かたまり」と「それ以外の地の文」に分ける。
+  function tokenizePrompt(text) {
+    const tokens = [];
+    let plain = '';
+    const flush = () => { if (plain) tokens.push({ group: false, text: plain }); plain = ''; };
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (GROUP_CLOSER[c]) {
+        const j = findGroupClose(text, i);
+        if (j > i) {
+          const seg = text.slice(i, j + 1);
+          if (isGroupToken(seg)) { flush(); tokens.push({ group: true, text: seg }); i = j; continue; }
+        }
+      }
+      plain += c;
+    }
+    flush();
+    return tokens;
+  }
   function splitTags(text) {
     if (!text) return [];
     const out = [];
-    for (const piece of String(text).split(EXT_TAG_RE_SPLIT)) {
-      if (!piece) continue;
-      if (EXT_TAG_RE_TEST.test(piece)) { out.push(piece); continue; }
-      for (const t of piece.split(/[,\r\n]+/)) {
+    for (const tok of tokenizePrompt(String(text))) {
+      if (tok.group && tok.text[0] === '<') { out.push(tok.text); continue; }
+      // かたまりは外装を外してから分ける（"(a, b:1.2)" のように中にカンマがある場合に備える）
+      const body = tok.group ? stripWrappers(tok.text) : tok.text;
+      for (const t of body.split(/[,\r\n]+/)) {
         if (t.trim().indexOf('──') === 0) continue;
         out.push(t);
       }
     }
-    return out.map((t) => normalizeTag(t)).filter((t) => t.length > 0);
+    return out.map((t) => normalizeTag(t))
+      // 括弧だけが残った断片（"((a:1.2))" の外側など）はタグにしない
+      .filter((t) => t.length > 0 && !/^[()\[\]{}<>\s]*$/.test(t));
   }
 
   // C# が抽出済みの {positive, negative, model} からカテゴリ別タグを作る。

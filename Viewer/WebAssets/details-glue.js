@@ -344,9 +344,23 @@
     return tag;
   }
 
+  // タグの区切り：カンマに加えて改行も区切りとする（行末にカンマが無いプロンプトで、
+  // 次の行の先頭タグとつながってしまうのを防ぐ）。<lora:...> 等の拡張記法は前後にカンマが
+  // 無くても独立したタグとして切り出す。複数シーンの区切り見出し行（"── ... ──"）はタグにしない。
+  const EXT_TAG_RE_SPLIT = /(<[a-z_]+:[^<>]*>)/i; // 捕捉グループ付き＝split 結果に区切り自身も残る
+  const EXT_TAG_RE_TEST = /^<[a-z_]+:[^<>]*>$/i;
   function splitTags(text) {
     if (!text) return [];
-    return text.split(',').map((t) => normalizeTag(t)).filter((t) => t.length > 0);
+    const out = [];
+    for (const piece of String(text).split(EXT_TAG_RE_SPLIT)) {
+      if (!piece) continue;
+      if (EXT_TAG_RE_TEST.test(piece)) { out.push(piece); continue; }
+      for (const t of piece.split(/[,\r\n]+/)) {
+        if (t.trim().indexOf('──') === 0) continue;
+        out.push(t);
+      }
+    }
+    return out.map((t) => normalizeTag(t)).filter((t) => t.length > 0);
   }
 
   // C# が抽出済みの {positive, negative, model} からカテゴリ別タグを作る。

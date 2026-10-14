@@ -61,9 +61,13 @@ const FileList = (function () {
     grid.tabIndex = 0;
 
     grid.addEventListener('mousedown', handleMouseDown);
-    grid.addEventListener('click', handleEmptyClick);
+    grid.addEventListener('click', handleClick);
     grid.addEventListener('keydown', handleKeyDown);
-    grid.addEventListener('dblclick', handleDblClick);
+    // ダブルクリックは dblclick イベントではなく click のクリック回数（e.detail）で判定する。
+    // Chromium はマウスを動かさずに素早くクリックし続けると回数を 3, 4, 5… と数え続け、
+    // dblclick を「回数がちょうど 2」のときしか発生させない。そのためフォルダーを開いた直後に
+    // 同じ位置で続けてダブルクリックすると（回数 3・4 になり）dblclick が来ず、開けなかった。
+    // grid.addEventListener('dblclick', ...) は使わない（併用すると 1 回目が二重に開く）。
 
     // Marquee + drag-out tracked on document so they survive dragging out of
     // the grid bounds.
@@ -302,11 +306,29 @@ const FileList = (function () {
 
   // ---- click / selection ----
 
-  function handleEmptyClick(e) {
+  // 直前の 1 クリック目が当たった項目のパス。続くクリックが同じ項目で、かつブラウザーが
+  // ダブルクリック間隔内と判定（e.detail >= 2）したら「ダブルクリック」として開く。
+  // 開いたらリセットするので、クリック回数が 3, 4… と続いても 2 クリックごとに 1 回開ける。
+  let dblFirstPath = null;
+
+  function handleClick(e) {
     if (suppressEmptyClick) {
       suppressEmptyClick = false;
+      dblFirstPath = null; // ドラッグ・範囲選択の後始末の click はダブルクリックに数えない
       return;
     }
+    const item = e.button === 0 ? e.target.closest('.file-item') : null;
+    if (item) {
+      const path = item.dataset.path;
+      if (e.detail >= 2 && dblFirstPath === path) {
+        dblFirstPath = null;
+        handleDblClick(e, item);
+      } else {
+        dblFirstPath = path;
+      }
+      return;
+    }
+    dblFirstPath = null;
     if (e.target === grid || e.target.classList.contains('icon-grid')) {
       clearSelection();
       anchor = null;
@@ -354,7 +376,7 @@ const FileList = (function () {
   let dragHighlightFolder = null;
   let marqueeEl = null;
   // A marquee drag fires a trailing `click` on the grid background; this flag
-  // tells handleEmptyClick to ignore that one click so the just-made selection
+  // tells handleClick to ignore that one click so the just-made selection
   // is not immediately cleared.
   let suppressEmptyClick = false;
 
@@ -479,7 +501,7 @@ const FileList = (function () {
         marqueeEl.remove();
         marqueeEl = null;
       }
-      // Swallow the trailing click so handleEmptyClick doesn't clear it.
+      // Swallow the trailing click so handleClick doesn't clear it.
       suppressEmptyClick = true;
     }
     pending = null;
@@ -590,8 +612,7 @@ const FileList = (function () {
 
   let dblTargetItem = null; // ダブルクリック対象（マウスショートカット用に一時保持）
 
-  function handleDblClick(e) {
-    const item = e.target.closest('.file-item');
+  function handleDblClick(e, item) {
     if (!item) return;
     e.preventDefault();
     e.stopPropagation();

@@ -38,6 +38,25 @@
   const videoSeekSeconds = document.getElementById('video_seek_seconds');
   const videoSeekSecondsMedium = document.getElementById('video_seek_seconds_medium');
   const videoSeekSecondsLarge = document.getElementById('video_seek_seconds_large');
+  const videoPresetRadios = Array.from(document.querySelectorAll('input[name="video_quality_preset"]'));
+  // 再生品質の個別項目（要素 id = 設定キー）と、キーが無いときの既定値（「標準」相当）。
+  const videoQualityDefaults = {
+    video_hwdec: true,
+    video_scale: 'lanczos',
+    video_cscale: 'lanczos',
+    video_dscale: 'hermite',
+    video_correct_downscaling: true,
+    video_sigmoid_upscaling: true,
+    video_deband: false,
+    video_dither: true,
+    video_deinterlace: 'auto',
+    video_deinterlace_field_rate: true,
+    video_interpolation: false,
+    video_pitch_correction: true,
+  };
+  const videoQualityItems = Object.keys(videoQualityDefaults)
+    .map((key) => ({ key, el: document.getElementById(key), def: videoQualityDefaults[key] }));
+  let videoQualitySeq = 0; // 再生品質を変更するたびに増やす。古い応答の破棄に使う。
 
   // 「決まったフォルダ」選択時だけパス入力／参照ボタンを有効化。
   function syncStartupEnabled() {
@@ -51,6 +70,17 @@
     const fixed = imgCountRadios.some((r) => r.checked && r.value === 'fixed');
     imgCountFixed.disabled = !fixed;
     document.querySelector('[data-page="imagewin"] .row.indent').style.opacity = fixed ? '1' : '0.5';
+  }
+
+  // 再生品質ブロックの表示を設定値に合わせる（初期表示と変更後の再読込で共用）。
+  function applyVideoQuality(s) {
+    const preset = s.video_quality_preset || 'medium';
+    videoPresetRadios.forEach((r) => { r.checked = r.value === preset; });
+    videoQualityItems.forEach(({ key, el, def }) => {
+      const v = (typeof s[key] === typeof def) ? s[key] : def;
+      if (typeof def === 'boolean') el.checked = v;
+      else el.value = v;
+    });
   }
 
   invoke('get_settings').then((s) => {
@@ -83,6 +113,7 @@
     videoSeekSeconds.value = (typeof s.video_seek_seconds === 'number') ? s.video_seek_seconds : 5;
     videoSeekSecondsMedium.value = (typeof s.video_seek_seconds_medium === 'number') ? s.video_seek_seconds_medium : 13;
     videoSeekSecondsLarge.value = (typeof s.video_seek_seconds_large === 'number') ? s.video_seek_seconds_large : 58;
+    if (videoQualitySeq === 0) applyVideoQuality(s); // 読み込み中に変更されていたら変更後の再読込に任せる
   }).catch(() => {});
 
   function bindCheckbox(el, key) {
@@ -129,6 +160,24 @@
   bindSeekSeconds(videoSeekSeconds, 'video_seek_seconds');
   bindSeekSeconds(videoSeekSecondsMedium, 'video_seek_seconds_medium');
   bindSeekSeconds(videoSeekSecondsLarge, 'video_seek_seconds_large');
+
+  // 再生品質。保存後に読み直し、プリセット → 個別項目、個別項目 → プリセットの連動を表示に反映する。
+  // 続けて変更されたときは最後の変更の再読込だけを反映する。保存に失敗したときも実際の値に戻す。
+  function setVideoQuality(key, value) {
+    const seq = ++videoQualitySeq;
+    invoke('set_setting', { key, value })
+      .catch(() => {})
+      .then(() => (seq === videoQualitySeq ? invoke('get_settings') : null))
+      .then((s) => { if (s && seq === videoQualitySeq) applyVideoQuality(s); })
+      .catch(() => {});
+  }
+  // 「カスタム」は表示専用（disabled）なので、ここでは送られない。
+  videoPresetRadios.forEach((r) => r.addEventListener('change', () => {
+    if (r.checked && r.value !== 'custom') setVideoQuality('video_quality_preset', r.value);
+  }));
+  videoQualityItems.forEach(({ key, el, def }) => el.addEventListener('change', () => {
+    setVideoQuality(key, typeof def === 'boolean' ? el.checked : el.value);
+  }));
 
   // 事前読み枚数。
   preloadCount.addEventListener('change', () => {

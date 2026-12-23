@@ -196,6 +196,117 @@
         </div>
         <p class="hint">既定は ←→ キーが「少し」、Shift+←→ が「普通」、Ctrl+←→ が「大きく」です。ショートカット設定で変更できます。</p>
         <p class="hint">音量・ミュート状態と、ウィンドウの位置・サイズは自動で記憶されます。</p>
+
+        <!-- 再生品質 -->
+        <h2 class="sub-head">再生品質</h2>
+        <div class="field">
+          <div class="field-label">プリセット</div>
+          <label class="row radio">
+            <input type="radio" name="video_quality_preset" value="high" />
+            <span>高画質</span>
+          </label>
+          <p class="hint">拡大縮小を最も丁寧に行い、階調の縞も消します。GPU の負荷が高くなります。</p>
+          <label class="row radio">
+            <input type="radio" name="video_quality_preset" value="medium" />
+            <span>標準</span>
+          </label>
+          <p class="hint">画質と負荷のバランスを取ります。</p>
+          <label class="row radio">
+            <input type="radio" name="video_quality_preset" value="low" />
+            <span>軽量</span>
+          </label>
+          <p class="hint">拡大縮小を簡易にし、インターレース解除を 1 秒 30 枚にします。性能の低い PC 向けです。</p>
+          <label class="row radio">
+            <input type="radio" name="video_quality_preset" value="custom" disabled />
+            <span>カスタム</span>
+          </label>
+          <p class="hint">プリセットを選ぶと、下の詳細設定がまとめて切り替わります。詳細設定を個別に変更すると「カスタム」になります。</p>
+        </div>
+        <div class="field">
+          <div class="field-label">詳細設定</div>
+          <label class="row">
+            <input type="checkbox" id="video_hwdec" />
+            <span>ハードウェアデコードを使う</span>
+          </label>
+          <p class="hint">GPU で動画をデコードして CPU の負荷を下げます。映像が乱れる場合は OFF にしてください。</p>
+          <div class="row">
+            <label class="unit sel-label" for="video_scale">拡大の方式</label>
+            <select id="video_scale" class="sel-input">
+              <option value="bilinear">バイリニア（最も軽い）</option>
+              <option value="bicubic">バイキュービック</option>
+              <option value="spline36">Spline36</option>
+              <option value="lanczos">Lanczos（標準）</option>
+              <option value="ewa_lanczos">EWA Lanczos</option>
+              <option value="ewa_lanczossharp">EWA Lanczos Sharp（最も高画質・重い）</option>
+            </select>
+          </div>
+          <div class="row">
+            <label class="unit sel-label" for="video_cscale">色の情報の拡大の方式</label>
+            <select id="video_cscale" class="sel-input">
+              <option value="bilinear">バイリニア（最も軽い）</option>
+              <option value="bicubic">バイキュービック</option>
+              <option value="spline36">Spline36</option>
+              <option value="lanczos">Lanczos（標準）</option>
+              <option value="ewa_lanczos">EWA Lanczos</option>
+              <option value="ewa_lanczossharp">EWA Lanczos Sharp（最も高画質・重い）</option>
+            </select>
+          </div>
+          <div class="row">
+            <label class="unit sel-label" for="video_dscale">縮小の方式</label>
+            <select id="video_dscale" class="sel-input">
+              <option value="bilinear">バイリニア（最も軽い）</option>
+              <option value="hermite">Hermite（標準）</option>
+              <option value="mitchell">Mitchell</option>
+              <option value="lanczos">Lanczos（最もシャープ）</option>
+            </select>
+          </div>
+          <label class="row">
+            <input type="checkbox" id="video_correct_downscaling" />
+            <span>縮小時の補正を行う</span>
+          </label>
+          <p class="hint">大きな動画を小さく表示するときのちらつきやモアレを抑えます。</p>
+          <label class="row">
+            <input type="checkbox" id="video_sigmoid_upscaling" />
+            <span>拡大時の輪郭のにじみを抑える</span>
+          </label>
+          <label class="row">
+            <input type="checkbox" id="video_deband" />
+            <span>階調の縞（バンディング）を目立たなくする</span>
+          </label>
+          <label class="row">
+            <input type="checkbox" id="video_dither" />
+            <span>ディザリングを行う</span>
+          </label>
+          <p class="hint">色の段差を目立たなくします。</p>
+          <div class="row">
+            <label class="unit sel-label" for="video_deinterlace">インターレース解除</label>
+            <select id="video_deinterlace" class="sel-input">
+              <option value="auto">自動（インターレースの映像のみ・標準）</option>
+              <option value="yes">常に行う</option>
+              <option value="no">行わない</option>
+            </select>
+          </div>
+          <p class="hint">テレビ放送の録画（TS）などに出る横縞を消す処理です。</p>
+          <label class="row">
+            <input type="checkbox" id="video_deinterlace_field_rate" />
+            <span>インターレース解除を 1 秒 60 枚で行う</span>
+          </label>
+          <p class="hint">OFF にすると 1 秒 30 枚になり負荷が下がりますが、動きの滑らかさが落ちます。</p>
+          <label class="row">
+            <input type="checkbox" id="video_interpolation" />
+            <span>フレーム補間を行う</span>
+          </label>
+          <p class="hint">ディスプレイの更新間隔に合わせて動きを滑らかにします。GPU の負荷が上がります。</p>
+        </div>
+        <div class="field">
+          <div class="field-label">音声</div>
+          <label class="row">
+            <input type="checkbox" id="video_pitch_correction" />
+            <span>再生速度を変えても音の高さを保つ</span>
+          </label>
+          <p class="hint">この項目はプリセットの対象外です。プリセットを切り替えても変わりません。</p>
+        </div>
+        <p class="hint">変更は再生中の動画にもすぐ反映されます。</p>
       </section>
     </main>
   </div>

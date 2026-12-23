@@ -80,6 +80,52 @@ public sealed class AppSettings
     public double VideoVolume { get; set; } = 1.0;           // 音量（自動記憶）
     public bool VideoMuted { get; set; }                     // ミュート状態（自動記憶）
 
+    // 動画の再生品質（mpv の設定。既定はプリセット「中」。項目の意味は Video/VideoQuality.cs）
+    public bool VideoHardwareDecode { get; set; } = true;
+    public string VideoScale { get; set; } = "lanczos";
+    public string VideoChromaScale { get; set; } = "lanczos";
+    public string VideoDownscale { get; set; } = "hermite";
+    public bool VideoCorrectDownscaling { get; set; } = true;
+    public bool VideoSigmoidUpscaling { get; set; } = true;
+    public bool VideoDeband { get; set; }
+    public bool VideoDither { get; set; } = true;
+    public string VideoDeinterlace { get; set; } = "auto";
+    public bool VideoDeinterlaceFieldRate { get; set; } = true;
+    public bool VideoInterpolation { get; set; }
+    public bool VideoPitchCorrection { get; set; } = true;
+
+    public Viewer.Video.VideoQuality GetVideoQuality() => new()
+    {
+        HardwareDecode = VideoHardwareDecode,
+        Scale = VideoScale,
+        ChromaScale = VideoChromaScale,
+        Downscale = VideoDownscale,
+        CorrectDownscaling = VideoCorrectDownscaling,
+        SigmoidUpscaling = VideoSigmoidUpscaling,
+        Deband = VideoDeband,
+        Dither = VideoDither,
+        Deinterlace = VideoDeinterlace,
+        DeinterlaceFieldRate = VideoDeinterlaceFieldRate,
+        Interpolation = VideoInterpolation,
+        PitchCorrection = VideoPitchCorrection,
+    };
+
+    public void SetVideoQuality(Viewer.Video.VideoQuality q)
+    {
+        VideoHardwareDecode = q.HardwareDecode;
+        VideoScale = q.Scale;
+        VideoChromaScale = q.ChromaScale;
+        VideoDownscale = q.Downscale;
+        VideoCorrectDownscaling = q.CorrectDownscaling;
+        VideoSigmoidUpscaling = q.SigmoidUpscaling;
+        VideoDeband = q.Deband;
+        VideoDither = q.Dither;
+        VideoDeinterlace = q.Deinterlace;
+        VideoDeinterlaceFieldRate = q.DeinterlaceFieldRate;
+        VideoInterpolation = q.Interpolation;
+        VideoPitchCorrection = q.PitchCorrection;
+    }
+
     // ファイル一覧：サムネイル表示（重い場合に OFF にできる）
     public bool FolderThumbnails { get; set; } = true;      // フォルダのサムネイル（直下1枚目）
     public bool ArchiveThumbnails { get; set; } = true;     // 圧縮ファイルのサムネイル（中の1枚目）

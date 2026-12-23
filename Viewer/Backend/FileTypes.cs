@@ -20,7 +20,7 @@ public static class FileTypes
     private static readonly HashSet<string> VideoExts = new(StringComparer.OrdinalIgnoreCase)
     {
         "mp4", "m4v", "mov", "avi", "wmv", "mkv", "webm",
-        "mpg", "mpeg", "ts", "m2ts", "3gp", "flv",
+        "mpg", "mpeg", "ts", "m2ts", "mts", "m2t", "vob", "3gp", "flv", "ogv", "asf",
     };
 
     public static bool IsImage(string path) => ImageExts.Contains(Ext(path));

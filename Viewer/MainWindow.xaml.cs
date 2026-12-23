@@ -89,6 +89,7 @@ public partial class MainWindow : Window
 
     // 動画ウィンドウ（単一インスタンス。仕様 §4 踏襲の簡易版）。
     private VideoWindow? _videoWindow;
+    private Video.VideoPlayer? _videoPlayer;
     private IpcBridge? _videoBridge;
     private string? _pendingVideoPath;
     // 連続再生用のプレイリスト（一覧ペインの表示順＝ソート/タグフィルター適用後の動画パス群）。
@@ -277,6 +278,20 @@ public partial class MainWindow : Window
         video_seek_seconds_medium = _settings.VideoSeekSecondsMedium,
         video_seek_seconds_large = _settings.VideoSeekSecondsLarge,
         video_window_always_on_top = _settings.VideoWindowAlwaysOnTop,
+        // 動画の再生品質（プリセットは各項目から求める。どれにも一致しなければ "custom"）
+        video_quality_preset = _settings.GetVideoQuality().PresetName(),
+        video_hwdec = _settings.VideoHardwareDecode,
+        video_scale = _settings.VideoScale,
+        video_cscale = _settings.VideoChromaScale,
+        video_dscale = _settings.VideoDownscale,
+        video_correct_downscaling = _settings.VideoCorrectDownscaling,
+        video_sigmoid_upscaling = _settings.VideoSigmoidUpscaling,
+        video_deband = _settings.VideoDeband,
+        video_dither = _settings.VideoDither,
+        video_deinterlace = _settings.VideoDeinterlace,
+        video_deinterlace_field_rate = _settings.VideoDeinterlaceFieldRate,
+        video_interpolation = _settings.VideoInterpolation,
+        video_pitch_correction = _settings.VideoPitchCorrection,
     };
 
     // 動画ウィンドウへ渡す設定（video_ready の初期値 / 変更時の video_settings_changed）。
@@ -453,6 +468,48 @@ public partial class MainWindow : Window
                 if (_videoWindow != null)
                     _videoWindow.Owner = _settings.VideoWindowAlwaysOnTop ? this : null;
                 break;
+            case "video_quality_preset":
+            case "video_hwdec":
+            case "video_scale":
+            case "video_cscale":
+            case "video_dscale":
+            case "video_correct_downscaling":
+            case "video_sigmoid_upscaling":
+            case "video_deband":
+            case "video_dither":
+            case "video_deinterlace":
+            case "video_deinterlace_field_rate":
+            case "video_interpolation":
+            case "video_pitch_correction":
+            {
+                var q = _settings.GetVideoQuality();
+                var qKey = Str(args, "key");
+                var qStr = args.TryGetProperty("value", out var qv) && qv.ValueKind == JsonValueKind.String ? qv.GetString() ?? "" : "";
+                var qOn = Bool(args, "value");
+                string Choice(string[] choices, string current) => Array.IndexOf(choices, qStr) >= 0 ? qStr : current;
+                q = qKey switch
+                {
+                    // プリセットは画質の項目だけを置き換える（音程の保持は画質と別の項目）。
+                    "video_quality_preset" => Video.VideoQuality.FromPreset(qStr) is { } preset
+                        ? preset with { PitchCorrection = q.PitchCorrection } : q,
+                    "video_hwdec" => q with { HardwareDecode = qOn },
+                    "video_scale" => q with { Scale = Choice(Video.VideoQuality.ScaleChoices, q.Scale) },
+                    "video_cscale" => q with { ChromaScale = Choice(Video.VideoQuality.ScaleChoices, q.ChromaScale) },
+                    "video_dscale" => q with { Downscale = Choice(Video.VideoQuality.DownscaleChoices, q.Downscale) },
+                    "video_correct_downscaling" => q with { CorrectDownscaling = qOn },
+                    "video_sigmoid_upscaling" => q with { SigmoidUpscaling = qOn },
+                    "video_deband" => q with { Deband = qOn },
+                    "video_dither" => q with { Dither = qOn },
+                    "video_deinterlace" => q with { Deinterlace = Choice(Video.VideoQuality.DeinterlaceChoices, q.Deinterlace) },
+                    "video_deinterlace_field_rate" => q with { DeinterlaceFieldRate = qOn },
+                    "video_interpolation" => q with { Interpolation = qOn },
+                    _ => q with { PitchCorrection = qOn },
+                };
+                _settings.SetVideoQuality(q);
+                SettingsService.Save(_settings);
+                _videoPlayer?.ApplyQuality(q); // 再生中の動画にもすぐ反映
+                break;
+            }
             case "image_window_per_tab":
                 _settings.ImageWindowPerTab = Bool(args, "value");
                 SettingsService.Save(_settings);
@@ -482,23 +539,10 @@ public partial class MainWindow : Window
 
         // 設定類は実 exe フォルダーに置く（単一 exe でも消えないように・仕様 §9）。
         var userData = Backend.AppPaths.Combine("WebView2Data");
-        // Chromium の自動再生ポリシーを解除。既定では「ユーザー操作なしの音声付き自動再生」が
-        // ブロックされるため、動画ウィンドウの「開いたとき自動で再生」設定が効かない。
-        // 再生するかどうかはアプリ側（video-glue の autoplay 設定反映）で制御する。
-        //
-        // --disable-direct-composition:
-        // WebView2 Runtime 152 で、<video> 再生中はページ側の変更（動画ウィンドウのコントロールバー
-        // やヒントの表示など）が画面に反映されず、クリックや詳細ペイン開閉で初めて描画される症状が
-        // 出る（DOM/スタイルは正しく、rAF も回っているのに DirectComposition 経路で提示されない）。
-        // --disable-direct-composition-video-overlays では直らず、DirectComposition 自体を止めると直る。
-        // 描画は引き続き GPU（D3D11 スワップチェーン）で行われる。
-        var envOptions = new CoreWebView2EnvironmentOptions
-        {
-            AdditionalBrowserArguments =
-                "--autoplay-policy=no-user-gesture-required " +
-                "--disable-direct-composition",
-        };
-        _env = await CoreWebView2Environment.CreateAsync(null, userData, envOptions);
+        // 動画は mpv で再生する（ページ内に <video> は無い）。動画ウィンドウは mpv の映像の上に
+        // 背景を透過にした WebView2 を重ねるので、DirectComposition は有効のままにすること
+        // （--disable-direct-composition を付けると透過にならず、操作画面が映像の下に隠れる）。
+        _env = await CoreWebView2Environment.CreateAsync(null, userData);
 
         BuildShellTree();
 
@@ -1011,9 +1055,11 @@ public partial class MainWindow : Window
     private async Task<IpcBridge> SetupWebViewAsync(
         Microsoft.Web.WebView2.Wpf.WebView2 view,
         string page,
-        Action<IpcBridge> registerCommands)
+        Action<IpcBridge> registerCommands,
+        CoreWebView2Environment? environment = null)
     {
-        await view.EnsureCoreWebView2Async(_env);
+        var env = environment ?? _env!;
+        await view.EnsureCoreWebView2Async(env);
         var core = view.CoreWebView2;
 
         // Tauri 互換シムをドキュメント生成時に注入（既存フロント流用）。
@@ -1025,7 +1071,7 @@ public partial class MainWindow : Window
 
         // 画像をディスクから直接配信（仕様 §3：キャッシュなし・WebView2 がデコード）。
         core.AddWebResourceRequestedFilter($"https://{FileHost}/*", CoreWebView2WebResourceContext.All);
-        core.WebResourceRequested += (s, args) => OnFileResourceRequested(_env!, args);
+        core.WebResourceRequested += (s, args) => OnFileResourceRequested(env, args);
 
         var bridge = new IpcBridge(core, Dispatcher);
         registerCommands(bridge);
@@ -1057,16 +1103,6 @@ public partial class MainWindow : Window
             deferral = args.GetDeferral();
             var uriStr = args.Request.Uri;
 
-            // 動画本体（t= サムネイル要求なし）は Range 対応でストリーミング配信（<video> 用・仕様 §4.6）。
-            // 全読みしない（動画は GB 級になり得る）。
-            var reqUri = new Uri(uriStr);
-            var vPath = QueryParam(reqUri.Query, "p");
-            if (!string.IsNullOrEmpty(vPath) && FileTypes.IsVideo(vPath) && ParseThumb(reqUri.Query) == 0)
-            {
-                RespondVideoStream(env, args, vPath);
-                return;
-            }
-
             var (bytes, mime) = await Task.Run(() => ReadImageBytes(uriStr));
             if (bytes == null)
                 args.Response = env.CreateWebResourceResponse(null, 404, "Not Found", "");
@@ -1081,147 +1117,6 @@ public partial class MainWindow : Window
         finally
         {
             try { deferral?.Complete(); } catch { /* 破棄済みリクエスト等 */ }
-        }
-    }
-
-    /// <summary>動画本体のストリーミング配信（&lt;video&gt; 用）。Range ヘッダー（シーク）に 206 で応える。
-    /// FileShare.ReadWrite | Delete で開き、再生中でも移動/削除を妨げない（仕様 §3 に準拠）。</summary>
-    private static void RespondVideoStream(CoreWebView2Environment env, CoreWebView2WebResourceRequestedEventArgs args, string path)
-    {
-        if (!File.Exists(path))
-        {
-            args.Response = env.CreateWebResourceResponse(null, 404, "Not Found", "");
-            return;
-        }
-
-        var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        long total = fs.Length;
-        var mime = VideoMimeOf(path);
-
-        string? range = null;
-        try { if (args.Request.Headers.Contains("Range")) range = args.Request.Headers.GetHeader("Range"); }
-        catch { /* ヘッダー無し */ }
-
-        long start = 0, end = total - 1;
-        bool partial = false;
-        if (!string.IsNullOrEmpty(range))
-        {
-            // "bytes=start-end" / "bytes=start-" / "bytes=-suffix"
-            var m = System.Text.RegularExpressions.Regex.Match(range!, @"bytes=(\d*)-(\d*)");
-            if (m.Success)
-            {
-                var g1 = m.Groups[1].Value;
-                var g2 = m.Groups[2].Value;
-                if (g1.Length > 0)
-                {
-                    start = long.Parse(g1);
-                    if (g2.Length > 0) end = long.Parse(g2);
-                }
-                else if (g2.Length > 0)
-                {
-                    start = Math.Max(0, total - long.Parse(g2)); // 末尾 N バイト
-                }
-                partial = true;
-            }
-        }
-
-        if (start < 0 || start >= total || end < start)
-        {
-            fs.Dispose();
-            args.Response = env.CreateWebResourceResponse(null, 416, "Range Not Satisfiable", $"Content-Range: bytes */{total}");
-            return;
-        }
-        if (end >= total) end = total - 1;
-
-        // WebView2 は WebResourceRequested の応答ストリームを丸ごとメモリへ読み出す。
-        // <video> は最初のリクエストで "Range: bytes=0-"（＝ファイル末尾まで）を送ってくるため、
-        // 要求どおりに応えると数 GB の動画で確保に失敗し、Chromium の OOM 例外
-        // （0xE0000008 / EmbeddedBrowserWebView.dll）でプロセスごと落ちる。
-        // 要求された範囲より短く返すのは HTTP 的に正当で、Chromium は続きを改めて Range で要求する。
-        if (end - start + 1 > MaxResponseChunk)
-        {
-            end = start + MaxResponseChunk - 1;
-            partial = true; // 全体は返せないので 206 + Content-Range で「続きがある」ことを伝える
-        }
-
-        fs.Position = start;
-        long len = end - start + 1;
-        var body = new SlicedStream(fs, len);
-        var headers = $"Content-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {len}";
-        if (partial)
-        {
-            headers += $"\r\nContent-Range: bytes {start}-{end}/{total}";
-            args.Response = env.CreateWebResourceResponse(body, 206, "Partial Content", headers);
-        }
-        else
-        {
-            args.Response = env.CreateWebResourceResponse(body, 200, "OK", headers);
-        }
-    }
-
-    private static string VideoMimeOf(string path) => Path.GetExtension(path).ToLowerInvariant() switch
-    {
-        ".mp4" or ".m4v" => "video/mp4",
-        ".mov" => "video/quicktime",
-        ".webm" => "video/webm",
-        ".mkv" => "video/x-matroska",
-        ".avi" => "video/x-msvideo",
-        ".wmv" => "video/x-ms-wmv",
-        ".mpg" or ".mpeg" => "video/mpeg",
-        ".ts" or ".m2ts" => "video/mp2t",
-        ".3gp" => "video/3gpp",
-        ".flv" => "video/x-flv",
-        _ => "application/octet-stream",
-    };
-
-    /// <summary>内側ストリームの現在位置から length バイトだけを見せる読み取り専用ラッパー
-    /// （Range 応答の本文用）。WebView2 は渡された Stream を IStream として扱い
-    /// Length（Stat）や Seek を呼ぶため、シーク対応が必須（無いと NotSupportedException）。
-    /// Dispose で内側の FileStream も閉じる。</summary>
-    private sealed class SlicedStream : Stream
-    {
-        private readonly Stream _inner;
-        private readonly long _start;   // スライス先頭の内側ストリーム位置
-        private readonly long _length;  // スライスの長さ
-        public SlicedStream(Stream inner, long length)
-        {
-            _inner = inner;
-            _start = inner.Position;
-            _length = length;
-        }
-        public override bool CanRead => true;
-        public override bool CanSeek => true;
-        public override bool CanWrite => false;
-        public override long Length => _length;
-        public override long Position
-        {
-            get => _inner.Position - _start;
-            set => _inner.Position = _start + Math.Clamp(value, 0, _length);
-        }
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            long remaining = _length - Position;
-            if (remaining <= 0) return 0;
-            return _inner.Read(buffer, offset, (int)Math.Min(count, remaining));
-        }
-        public override long Seek(long offset, SeekOrigin origin)
-        {
-            Position = origin switch
-            {
-                SeekOrigin.Begin => offset,
-                SeekOrigin.Current => Position + offset,
-                SeekOrigin.End => _length + offset,
-                _ => throw new ArgumentOutOfRangeException(nameof(origin)),
-            };
-            return Position;
-        }
-        public override void Flush() { }
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) _inner.Dispose();
-            base.Dispose(disposing);
         }
     }
 
@@ -1798,20 +1693,35 @@ public partial class MainWindow : Window
         }
         if (_settings.VideoWindowMaximized) win.WindowState = WindowState.Maximized;
 
+        var player = new Video.VideoPlayer(Dispatcher)
+        {
+            Log = line => System.Diagnostics.Debug.WriteLine(line),
+        };
+        player.PreviewWindow = () => win.PreviewHost.VideoHandle;
+        player.LayoutPreview = rect => win.LayoutPreview(rect);
+        _videoPlayer = player;
+
         win.Closing += (s, _) => SaveVideoWindowBounds((VideoWindow)s!);
         win.Closed += (_, _) =>
         {
             _videoWindow = null;
             _videoBridge = null;
+            _videoPlayer = null;
+            // mpv は動画用の子ウィンドウへ描いているので、ウィンドウが消える前に止める。
+            player.Dispose();
             // WPF の WebView2 はウィンドウを閉じても自動破棄されず、ブラウザ側インスタンス
             // （＝動画・音声の再生）が残り続ける。明示的に Dispose して即時停止・解放する。
             try { win.View.Dispose(); } catch { /* 破棄済みは無視 */ }
         };
         win.Show();
 
+        // 動画用の子ウィンドウは Show で作られる。mpv をそこへ描画させる。
+        player.Start(win.VideoHost.VideoHandle, _settings.GetVideoQuality(), _settings.VideoVolume, _settings.VideoMuted);
+
         _videoBridge = await SetupWebViewAsync(win.View, "video.html", b =>
         {
             RegisterCommands(b, null); // get_image_details / open_with_default_app 等の共通コマンド
+            player.Register(b);
             b.Register("video_ready", _ =>
             {
                 // パス＋動画ウィンドウ設定（自動再生/既定ループ/シーク秒数/音量）を初期データとして返す。
@@ -1841,7 +1751,10 @@ public partial class MainWindow : Window
             });
         });
 
-        // <video> 標準コントロールの全画面ボタン（HTML 全画面要素）にウィンドウを追随させる。
+        // WebView2 の子ウィンドウができたので、動画用の子ウィンドウをその下へ送る。
+        win.OrderVideoWindows();
+
+        // 全画面ボタン（HTML 全画面要素）にウィンドウを追随させる。
         var core = win.View.CoreWebView2;
         core.ContainsFullScreenElementChanged += (_, _) => win.SetFullscreen(core.ContainsFullScreenElement);
 

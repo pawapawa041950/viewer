@@ -72,6 +72,16 @@ html, body {
 /* 設定項目グループ */
 .field { margin-bottom: 18px; }
 .field-label { font-weight: 600; margin-bottom: 6px; }
+/* ページ内の小見出し */
+.sub-head {
+  font-size: 16px;
+  font-weight: 400;
+  margin: 24px 0 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+/* 縦に並ぶ選択欄の左端を揃えるためのラベル幅 */
+.sel-label { min-width: 150px; }
 .row.radio { padding: 4px 0; }
 .row.radio input[type="radio"] { width: 16px; height: 16px; cursor: pointer; }
 .row.indent { margin-left: 24px; gap: 8px; }

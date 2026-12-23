@@ -47,4 +47,13 @@
     <Resource Include="Resources\icon\app.ico" />
   </ItemGroup>
 
+  <!-- libmpv（動画再生）。LGPL 版を vendor/mpv に置く（README 参照。リポジトリには含めない）。
+       exe の隣へコピーし、単一 exe には含めない（利用者が DLL を差し替えられるようにするため）。 -->
+  <ItemGroup Condition="Exists('..\vendor\mpv\libmpv-2.dll')">
+    <None Include="..\vendor\mpv\libmpv-2.dll" Link="libmpv-2.dll"
+          CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <None Include="..\vendor\mpv\LICENSE.LGPL" Link="libmpv-LICENSE.LGPL.txt"
+          CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+
 </Project>

@@ -11,7 +11,7 @@
   function isArchive(path) { return /\.(zip|7z|rar)$/i.test(path); }
   // 動画（FileTypes.cs の VideoExts と一致させる）。プレビュー＝シェルサムネイル、
   // メタデータ＝MP4 の ComfyUI prompt 等（get_image_details がコンテナを解釈）。
-  function isVideo(path) { return /\.(mp4|m4v|mov|avi|wmv|mkv|webm|mpe?g|ts|m2ts|3gp|flv)$/i.test(path); }
+  function isVideo(path) { return /\.(mp4|m4v|mov|avi|wmv|mkv|webm|mpe?g|ts|m2ts|mts|m2t|vob|3gp|flv|ogv|asf)$/i.test(path); }
 
   // 一覧ペインと同じく、フォルダー/圧縮ファイルのサムネイル表示は設定で ON/OFF できる。
   // 「一覧でサムネイルが出ているフォルダー/書庫」だけ詳細ペインにも出す、という要件のため

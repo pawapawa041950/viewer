@@ -33,3 +33,6 @@ CLAUDE.md
 
 # Icon design scratch (mockups; generator script + final app.ico are kept/tracked)
 design/candidates/
+
+# libmpv binary (see README)
+vendor/mpv/libmpv-2.dll

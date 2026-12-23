@@ -1,11 +1,14 @@
 // 動画ウィンドウ（video.html）のグルー（仕様 §4 の画像ウィンドウを踏襲した簡易版）。
-// 中央に <video>（アスペクト比維持でフィット・自前コントロール）、右側に詳細ペイン。
+// 中央に映像（アスペクト比維持でフィット・自前コントロール）、右側に詳細ペイン。
+// 映像はホストの mpv が WebView2 の下の子ウィンドウへ描く。このページは背景を透過にして
+// 操作画面だけを重ね、mpv-video.js のアダプター（<video> 風のオブジェクト）越しに操作する。
 // ズーム/回転/複数表示/送りは無し。メタデータ表示は画像と同じ get_image_details。
 (() => {
   'use strict';
   const invoke = window.invoke;
-  const vid = document.getElementById('vid');
+  const vid = window.MpvVideo.create(document.getElementById('vid'));
   const errBox = document.getElementById('errBox');
+  const errMsg = document.getElementById('errMsg');
   const openExternal = document.getElementById('openExternal');
   const overlayEl = document.getElementById('overlay');
   window.DetailsRender.bindCopy(overlayEl); // プロンプト欄の「コピー」ボタン
@@ -76,24 +79,16 @@
   }
 
   function baseName(p) { return (p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop(); }
-  // 動画本体の配信 URL（t 無し＝ホストが Range 対応でストリーミング配信する）。
-  function srcUrl(p) { return 'https://file.viewer/raw?p=' + encodeURIComponent(p); }
-
   // quiet=true は連続再生による自動切り替え用：コントローラーを表示しない
   // （隠れていれば隠れたまま、表示中ならそのままタイマーに任せる）。
+  // 切り替えの間、mpv は前の動画の最後のフレームを表示したままにするので黒画面は挟まらない。
   function load(path, paths, quiet) {
     if (Array.isArray(paths)) playlist = paths;
-    holdFrame(path); // src を差し替える前に、切り替え中に見せる静止フレームを用意する
-    // 先読みしていたのと別の動画へ移る場合（前の動画へ戻る・一覧から別の動画を開く等）は、
-    // 使われない先読みをその場で解放する。
-    if (!samePath(preloadPath, path)) clearPreload();
     current = { path };
     errBox.classList.add('hidden');
-    vid.classList.remove('hidden');
     clearAb(); // A-B 区間は動画ごとの情報なので切替時に解除（ループ設定は維持）
-    vid.src = srcUrl(path);
-    armFrameRelease();
-    setPreviewSrc(srcUrl(path));
+    vid.open(path);
+    setPreviewSrc(path);
     seekBuffered.style.width = '0%';
     updateProgress();
     if (!quiet) revealUi();
@@ -101,103 +96,12 @@
     refreshOverlayIfVisible();
   }
 
-  // ---- 切り替え時のフラッシュ対策（静止フレーム＋次の動画の先読み） ----
-  // <video> の src を差し替えると、新しい動画の最初のフレームが出るまで背景の黒が見える。
-  // その間だけ canvas に静止フレームを描いて重ね、最初のフレームが表示されたら外す。
-  // 先読み済みなら「次の動画の最初のフレーム」、無ければ「今の動画の最後のフレーム」を使う。
-  // canvas は表示のみ（ピクセルを読み出さない）なので、別オリジンの動画でも描ける。
-  const freezeEl = document.getElementById('freeze');
-  const freezeCtx = freezeEl.getContext('2d');
-  const FREEZE_MAX_SIDE = 3840;   // canvas の長辺上限(px)。8K 等でメモリを使いすぎないため
-  const FREEZE_TIMEOUT_MS = 4000; // 読み込みが極端に遅い・失敗した場合に静止画が残り続けないよう外す
-  let freezeSeq = 0, freezeTimer = null, freezeLateTimer = null, freezeVfc = 0;
-  function samePath(a, b) { return !!a && !!b && a.toLowerCase() === b.toLowerCase(); }
-  function holdFrame(nextPath) {
-    let src = null;
-    if (samePath(preloadPath, nextPath) && nextVid.readyState >= 2 && nextVid.videoWidth) src = nextVid;
-    else if (current && vid.readyState >= 2 && vid.videoWidth) src = vid;
-    // 描ける絵が無い場合（初回・連打で読み込み途中・エラー後）は何もしない。
-    // 既に静止フレームを表示中なら、それをそのまま見せ続ける。
-    if (!src) return;
-    const vw = src.videoWidth, vh = src.videoHeight;
-    const k = Math.min(1, FREEZE_MAX_SIDE / Math.max(vw, vh));
-    const w = Math.max(1, Math.round(vw * k)), h = Math.max(1, Math.round(vh * k));
-    try {
-      if (freezeEl.width !== w || freezeEl.height !== h) { freezeEl.width = w; freezeEl.height = h; }
-      freezeCtx.drawImage(src, 0, 0, w, h);
-    } catch (e) { return; }
-    freezeEl.classList.remove('hidden');
-  }
-  // 解除待ち（タイマー・フレーム通知）をすべて取り消す。切り替えの連打で溜まらないようにする。
-  function cancelFrameWaits() {
-    freezeSeq++;
-    clearTimeout(freezeTimer); freezeTimer = null;
-    clearTimeout(freezeLateTimer); freezeLateTimer = null;
-    if (freezeVfc && typeof vid.cancelVideoFrameCallback === 'function') vid.cancelVideoFrameCallback(freezeVfc);
-    freezeVfc = 0;
-  }
-  function releaseFrame() {
-    cancelFrameWaits();
-    if (freezeEl.classList.contains('hidden')) return;
-    freezeEl.classList.add('hidden');
-    // 非表示でも canvas は描画バッファ（4K で約 33MB）を持ち続けるので、サイズ 0 にして手放す。
-    freezeEl.width = 0;
-    freezeEl.height = 0;
-  }
-  // 新しい動画の最初のフレームが画面に出たら静止フレームを外す（src 差し替えの直後に呼ぶ）。
-  function armFrameRelease() {
-    cancelFrameWaits();
-    if (freezeEl.classList.contains('hidden')) return;
-    const my = freezeSeq;
-    const done = () => { if (my === freezeSeq) releaseFrame(); };
-    if (typeof vid.requestVideoFrameCallback === 'function') freezeVfc = vid.requestVideoFrameCallback(done);
-    freezeTimer = setTimeout(done, FREEZE_TIMEOUT_MS);
-  }
-  // requestVideoFrameCallback が来ない環境向けの保険：データ到着から少し待って外す。
-  vid.addEventListener('loadeddata', () => {
-    if (freezeEl.classList.contains('hidden')) return;
-    const my = freezeSeq;
-    clearTimeout(freezeLateTimer);
-    freezeLateTimer = setTimeout(() => { if (my === freezeSeq) releaseFrame(); }, 250);
-  });
-
-  // 連続再生中は、終わりが近づいたら次の動画を裏で読み込んでおく（切り替えの待ちを短くする）。
-  // 再生中の動画の読み込みと競合しないよう、残り PRELOAD_LEAD_SEC 秒を切ってから始める。
-  const nextVid = document.createElement('video');
-  nextVid.muted = true;
-  nextVid.preload = 'auto';
-  nextVid.playsInline = true;
-  const PRELOAD_LEAD_SEC = 10;
-  let preloadPath = null;
-  function clearPreload() {
-    if (!preloadPath) return;
-    preloadPath = null;
-    nextVid.removeAttribute('src');
-    nextVid.load();
-  }
-  // 先読みは常に「今の再生モードと一覧で、次に自動再生される 1 本」だけを持つ。
-  // 連続再生 Off・A-B リピート中・次が無い・次が変わった（並べ替え等）ときは解放する。
-  function updatePreload() {
-    const next = (contOn && current && !abActive()) ? nextInList(loopOn) : null;
-    const want = (next && !samePath(next, current.path)) ? next : null;
-    if (!samePath(preloadPath, want)) clearPreload();
-    if (!want || preloadPath) return;
-    const d = vid.duration;
-    if (!isFinite(d) || d <= 0 || d - vid.currentTime > PRELOAD_LEAD_SEC) return;
-    preloadPath = want;
-    nextVid.src = srcUrl(want);
-  }
-  vid.addEventListener('timeupdate', updatePreload);
-  // 本体側が読み込めたら、同じ動画を指している先読みは役目を終えたので解放する。
-  vid.addEventListener('loadeddata', () => {
-    if (current && samePath(preloadPath, current.path)) clearPreload();
-  });
-
-  // 再生できない形式（MKV 等）は既定アプリへのフォールバックを出す。
+  // 再生できないファイルは既定アプリへのフォールバックを出す。
   vid.addEventListener('error', () => {
     if (!current) return;
-    releaseFrame();
-    clearPreload();
+    // 再生エンジン（libmpv-2.dll）が無い・読み込めない場合は、その旨をそのまま伝える。
+    const msg = vid.errorMessage || '';
+    errMsg.textContent = /libmpv|mpv |見つかりません/.test(msg) ? msg : 'このファイルは再生できません';
     errBox.classList.remove('hidden');
   });
   openExternal.addEventListener('click', () => {
@@ -212,7 +116,15 @@
     overlayResizer.classList.toggle('hidden', !overlayVisible);
     detailBtn.classList.toggle('active', overlayVisible);
     if (overlayVisible) updateOverlay();
+    syncVideoMargin();
   }
+  // 詳細ペインが覆う分だけ、映像を左側の領域に収める（mpv の映像は窓全体に描かれるため）。
+  function syncVideoMargin() {
+    const total = window.innerWidth || 1;
+    const w = overlayVisible ? overlayEl.getBoundingClientRect().width + overlayResizer.getBoundingClientRect().width : 0;
+    vid.setRightMargin(Math.max(0, Math.min(0.95, w / total)));
+  }
+  window.addEventListener('resize', syncVideoMargin);
   function refreshOverlayIfVisible() { if (overlayVisible) updateOverlay(); }
   async function updateOverlay() {
     if (!current) { overlayEl.innerHTML = '<div class="row">動画なし</div>'; return; }
@@ -232,6 +144,7 @@
       if (!resizing) return;
       const w = Math.max(180, Math.min(window.innerWidth * 0.7, window.innerWidth - e.clientX));
       overlayEl.style.width = w + 'px';
+      syncVideoMargin();
     });
     window.addEventListener('mouseup', () => {
       if (!resizing) return;
@@ -268,7 +181,7 @@
   detailBtn.addEventListener('click', toggleOverlay);
 
   // ---- 再生モード（ループ / 連続再生 の独立した 2 つの On/Off トグル）----
-  // ループ On  / 連続 Off : 同じ動画を繰り返す（<video> の loop でギャップ最小）
+  // ループ On  / 連続 Off : 同じ動画を繰り返す（mpv の loop-file でギャップ最小）
   // ループ Off / 連続 On  : 再生し終わったら一覧の並び順で次の動画へ。最後の動画で停止
   // ループ On  / 連続 On  : 次の動画へ進み、最後の動画が終わったら最初の動画へ戻る
   // 両方 Off             : 単発（終端で停止）
@@ -278,7 +191,6 @@
     vid.loop = loopOn && !contOn;
     loopBtn.classList.toggle('active', loopOn);
     contBtn.classList.toggle('active', contOn);
-    updatePreload(); // 一時停止中でも、モード変更で不要になった先読みをすぐ解放する
   }
   function toggleLoop() {
     setPlayMode(!loopOn, contOn);
@@ -341,8 +253,9 @@
 
   // ---- A-B リピート（シークバー上の ▼ マーカーで区間指定） ----
   // A-B ボタン / A キーで ON/OFF。ON にすると A=現在位置・B=末尾 でマーカーを出し、
-  // ▼ をドラッグして区間を調整する。区間内は帯で表示。B 点到達で A 点へ戻る（rAF 監視）。
+  // ▼ をドラッグして区間を調整する。区間内は帯で表示。B 点到達で A 点へ戻る（折り返しは mpv が行う）。
   let abA = null, abB = null;
+  let abSentA = null, abSentB = null; // mpv へ送った区間（同じ値を送り直さないため）
   const AB_MIN_GAP = 0.2; // A と B の最小間隔（秒）
   function fmtTime(t) {
     t = Math.max(0, t || 0);
@@ -352,6 +265,10 @@
   function abActive() { return abA !== null && abB !== null; }
   function updateAbUi() {
     const on = abActive();
+    if (abA !== abSentA || abB !== abSentB) {
+      abSentA = abA; abSentB = abB;
+      vid.setAbLoop(on ? abA : null, on ? abB : null);
+    }
     abBtn.classList.toggle('active', on);
     abBtn.title = on
       ? 'A-B リピート中 ' + fmtTime(abA) + ' – ' + fmtTime(abB) + '（クリックで解除・▼ をドラッグで調整）'
@@ -383,13 +300,9 @@
     revealUi();
   }
   abBtn.addEventListener('click', cycleAb);
-  (function abTick() {
-    if (abActive() && vid.currentTime >= abB) vid.currentTime = abA;
-    requestAnimationFrame(abTick);
-  })();
   // 終端到達時の挙動。A-B リピート中はそれを最優先（B 点が末尾付近で ended が先に来るケース）、
   // それ以外は再生モードに従う（連続再生なら一覧の次の動画へ。ループ On なら末尾から先頭へ戻る）。
-  // ループ On / 連続 Off は <video>.loop が効くので ended は発生しない。
+  // ループ On / 連続 Off は mpv の loop-file が効くので ended は発生しない。
   vid.addEventListener('ended', () => {
     if (abActive()) { vid.currentTime = abA; vid.play().catch(() => {}); return; }
     // 連続再生で次が無い（末尾で停止）ときは、通常の一時停止と同じくコントローラーを出す。
@@ -438,49 +351,44 @@
     return Math.max(0, Math.min(1, ratio)) * duration();
   }
   // ---- シークバーのサムネイルプレビュー（YouTube 風） ----
-  // 非表示の 2 本目の <video> を対象時刻へシークし、フレームを canvas に描いてポップアップ表示。
-  // ページ(app.viewer)と動画(file.viewer)は別オリジンだが、canvas は「表示のみ」で
-  // ピクセルを読み出さない（toDataURL 等をしない）ため tainted でも描画・表示できる。
-  const previewVid = document.createElement('video');
-  previewVid.muted = true;
-  previewVid.preload = 'auto';
-  previewVid.playsInline = true;
+  // ホストが 2 つ目の mpv で対象時刻のフレームを小さな子ウィンドウへ描く。子ウィンドウは
+  // このページの下にあるので、ポップアップの中に透過の「窓」（pvHole）を開け、その位置と
+  // 大きさをホストへ伝えて重ねる。
   const pvBox = document.getElementById('seekPreview');
-  const pvCanvas = document.getElementById('seekPreviewCanvas');
+  const pvHole = document.getElementById('seekPreviewHole');
   const pvLabel = document.getElementById('seekPreviewLabel');
-  const pvCtx = pvCanvas.getContext('2d');
   const PV_W = 168; // 表示幅(px)。高さは動画のアスペクト比から算出。
-  let pvReady = false, pvSeeking = false, pvWantTime = null;
-
-  function setPreviewSrc(url) {
-    pvReady = false; pvSeeking = false; pvWantTime = null;
-    previewVid.src = url;
-  }
-  previewVid.addEventListener('loadeddata', () => { pvReady = true; });
-  previewVid.addEventListener('seeked', () => {
-    drawPreviewFrame();
-    pvSeeking = false;
-    if (pvWantTime !== null) pumpPreview();
-  });
-  function drawPreviewFrame() {
-    const vw = previewVid.videoWidth, vh = previewVid.videoHeight;
-    if (!vw || !vh) return;
-    const h = Math.max(1, Math.round(PV_W * vh / vw));
-    if (pvCanvas.width !== PV_W || pvCanvas.height !== h) { pvCanvas.width = PV_W; pvCanvas.height = h; }
-    try { pvCtx.drawImage(previewVid, 0, 0, PV_W, h); } catch (e) { /* 一部フレームで失敗しても無視 */ }
+  const PV_EXACT_MAX_SEC = 600; // これより長い動画はキーフレーム単位で探す（追従を軽くする）
+  let pvPath = null, pvWantTime = null, pvRaf = 0;
+  function setPreviewSrc(path) {
+    pvPath = path;
+    hidePreview();
   }
   function pumpPreview() {
-    if (pvWantTime === null || !pvReady) return;
-    pvSeeking = true;
+    pvRaf = 0;
+    if (pvWantTime === null || !pvPath || !pvBox.classList.contains('show')) return;
     const t = pvWantTime; pvWantTime = null;
-    try { previewVid.currentTime = t; } catch (e) { pvSeeking = false; }
+    const r = pvHole.getBoundingClientRect();
+    invoke('mpv_preview', {
+      path: pvPath, time: t, exact: duration() <= PV_EXACT_MAX_SEC,
+      x: r.left, y: r.top, w: r.width, h: r.height,
+    }).catch(() => {});
   }
-  // 対象時刻のフレームを要求（連続要求は最新だけ処理＝ドラッグ中も軽い）。preview 不可なら false。
+  // 対象時刻のフレームを要求（連続要求は描画 1 回につき最新だけ送る＝ドラッグ中も軽い）。
+  // 映像の大きさがまだ分からない（読み込み中・音声のみ）ときは false。
   function requestPreview(t) {
-    if (!pvReady) return false;
+    const vw = vid.videoWidth, vh = vid.videoHeight;
+    if (!pvPath || !vw || !vh) return false;
+    pvHole.style.height = Math.max(1, Math.round(PV_W * vh / vw)) + 'px';
     pvWantTime = t;
-    if (!pvSeeking) pumpPreview();
+    if (!pvRaf) pvRaf = requestAnimationFrame(pumpPreview);
     return true;
+  }
+  function hidePreview() {
+    pvWantTime = null;
+    if (!pvBox.classList.contains('show')) return;
+    pvBox.classList.remove('show');
+    invoke('mpv_preview_hide').catch(() => {});
   }
   // ポップアップの水平位置。画面外へはみ出さないよう seek バー幅でクランプする。
   function positionPreview(pct) {
@@ -503,12 +411,13 @@
       positionPreview(pct);
       seekTip.classList.remove('show');
     } else {
+      hidePreview();
       seekTip.textContent = label;
       seekTip.style.left = pct + '%';
       seekTip.classList.add('show');
     }
   }
-  function hideSeekTip() { seekTip.classList.remove('show'); pvBox.classList.remove('show'); }
+  function hideSeekTip() { seekTip.classList.remove('show'); hidePreview(); }
 
   function updateProgress() {
     const d = duration();
@@ -519,15 +428,8 @@
   }
   function updateBuffered() {
     const d = duration();
-    if (!(d > 0) || vid.buffered.length === 0) { seekBuffered.style.width = '0%'; return; }
-    // 現在位置を含む範囲の終端（無ければ最大の終端）
-    let end = 0;
-    for (let i = 0; i < vid.buffered.length; i++) {
-      const s0 = vid.buffered.start(i), e0 = vid.buffered.end(i);
-      if (s0 <= vid.currentTime && vid.currentTime <= e0) { end = e0; break; }
-      end = Math.max(end, e0);
-    }
-    seekBuffered.style.width = (end / d) * 100 + '%';
+    const end = vid.bufferedEnd;
+    seekBuffered.style.width = (d > 0 && end > 0) ? Math.min(100, (end / d) * 100) + '%' : '0%';
   }
   vid.addEventListener('timeupdate', updateProgress);
   vid.addEventListener('loadedmetadata', () => { updateProgress(); updateBuffered(); updateAbUi(); });
@@ -673,7 +575,7 @@
   }
   function toggleFullscreen() {
     // stage（動画＋自前コントロール）を全画面にする。ホストがウィンドウを追随
-    // （ContainsFullScreenElementChanged）。<video> 単体だとコントロールが出ない。
+    // （ContainsFullScreenElementChanged）。
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else stage.requestFullscreen().catch(() => {});
   }
@@ -738,7 +640,7 @@
     // 一覧のソート変更・フォルダー更新に連続再生のプレイリストを追従させる。
     ev.listen('video_list_changed', (e) => {
       const p = e && e.payload;
-      if (p && Array.isArray(p.paths)) { playlist = p.paths; updatePreload(); }
+      if (p && Array.isArray(p.paths)) playlist = p.paths;
     });
   }
 

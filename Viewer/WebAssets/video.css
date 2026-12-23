@@ -7,7 +7,7 @@ html, body {
   margin: 0;
   width: 100%;
   height: 100%;
-  background: #000;
+  background: transparent;
   overflow: hidden;
   user-select: none;
   font-family: "Segoe UI", "Yu Gothic UI", sans-serif;
@@ -26,23 +26,14 @@ body { display: flex; flex-direction: row; }
   overflow: hidden;
 }
 
-/* アスペクト比維持でフィット。コントロールバーは <video> 標準のもの。 */
-.stage video {
+/* 映像はホストの mpv がこのページの下（別の子ウィンドウ）に描く。ページの背景は透過にして、
+   ここは映像の位置でクリックを受けるだけの透明な面。 */
+.stage .video-surface {
   width: 100%;
   height: 100%;
-  object-fit: contain;
-  outline: none;
 }
-/* 動画切り替え中の静止フレーム。<video> と同じ枠・同じフィット方法で真上に重ねる。 */
-.stage .freeze {
-  position: absolute;
-  left: 0; top: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  pointer-events: none;
-}
-.stage .freeze.hidden { display: none; }
+/* 全画面時の背景（既定は黒）も透過にして、下の映像を見せる。 */
+.stage::backdrop { background: transparent; }
 /* コントロール非表示中は動画上のカーソルも隠す（再生中の没入感。動くと戻る） */
 .stage.idle { cursor: none; }
 
@@ -155,36 +146,35 @@ body { display: flex; flex-direction: row; }
 }
 .seek-tip.show { opacity: 1; }
 
-/* シークバーのサムネイルプレビュー（YouTube 風）。ホバー/スクラブ/A-B ドラッグ中に出す。 */
+/* シークバーのサムネイルプレビュー（YouTube 風）。ホバー/スクラブ/A-B ドラッグ中に出す。
+   フレームはホストがこのページの下の子ウィンドウへ描くので、箱の中央（.seek-preview-hole）は
+   何も塗らずに透過の「窓」にし、枠（border）とラベルだけを描く。 */
 .seek-preview {
   position: absolute;
   bottom: 100%;
   margin-bottom: 10px;
   transform: translateX(-50%);
-  background: rgba(20, 24, 34, 0.95);
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 4px solid rgb(20, 24, 34);
   border-radius: 7px;
-  padding: 4px;
+  outline: 1px solid rgba(255, 255, 255, 0.18);
   pointer-events: none;
   opacity: 0;
-  transition: opacity 0.1s;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
   z-index: 4;
 }
 .seek-preview.show { opacity: 1; }
-.seek-preview-canvas {
+.seek-preview-hole {
   display: block;
-  border-radius: 4px;
-  background: #000;
   width: 168px;   /* 高さは JS がアスペクト比に合わせて設定 */
-  height: auto;
+  height: 94px;
 }
 .seek-preview-label {
   text-align: center;
   font-size: 12px;
   color: #fff;
   font-variant-numeric: tabular-nums;
-  margin-top: 3px;
+  padding-top: 3px;
+  background: rgb(20, 24, 34);
 }
 
 /* ---- A-B マーカー（▼）。トラックの真上に置き、ドラッグで区間を変える ---- */

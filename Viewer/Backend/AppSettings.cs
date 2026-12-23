@@ -77,6 +77,13 @@ public sealed class AppSettings
     public int VideoSeekSeconds { get; set; } = 5;           // 「少し進む/戻る」のシーク秒数(1-999)
     public int VideoSeekSecondsMedium { get; set; } = 13;    // 「普通に進む/戻る」のシーク秒数(1-999)
     public int VideoSeekSecondsLarge { get; set; } = 58;     // 「大きく進む/戻る」のシーク秒数(1-999)
+    // 動画のスクリーンショット（動画そのものの解像度で保存する）
+    public string VideoScreenshotFormat { get; set; } = "png";      // png / jpg / webp / bmp
+    public int VideoScreenshotPngCompression { get; set; } = 7;      // PNG の圧縮レベル(0-9。画質は変わらない)
+    public int VideoScreenshotJpegQuality { get; set; } = 90;        // JPEG の品質(1-100)
+    public int VideoScreenshotWebpQuality { get; set; } = 90;        // WebP の品質(1-100)
+    public bool VideoScreenshotWebpLossless { get; set; } = false;   // WebP を可逆圧縮にする
+    public string VideoScreenshotFolder { get; set; } = "";          // 保存先（空＝動画と同じフォルダー）
     public double VideoVolume { get; set; } = 1.0;           // 音量（自動記憶）
     public bool VideoMuted { get; set; }                     // ミュート状態（自動記憶）
 

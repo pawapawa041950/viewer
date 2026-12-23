@@ -315,6 +315,12 @@ public partial class MainWindow : Window
         video_seek_seconds = _settings.VideoSeekSeconds,
         video_seek_seconds_medium = _settings.VideoSeekSecondsMedium,
         video_seek_seconds_large = _settings.VideoSeekSecondsLarge,
+        video_screenshot_format = _settings.VideoScreenshotFormat,
+        video_screenshot_png_compression = _settings.VideoScreenshotPngCompression,
+        video_screenshot_jpeg_quality = _settings.VideoScreenshotJpegQuality,
+        video_screenshot_webp_quality = _settings.VideoScreenshotWebpQuality,
+        video_screenshot_webp_lossless = _settings.VideoScreenshotWebpLossless,
+        video_screenshot_folder = _settings.VideoScreenshotFolder,
         video_window_always_on_top = _settings.VideoWindowAlwaysOnTop,
         // 動画の再生品質（プリセットは各項目から求める。どれにも一致しなければ "custom"）
         video_quality_preset = _settings.GetVideoQuality().PresetName(),
@@ -503,6 +509,33 @@ public partial class MainWindow : Window
                     SettingsService.Save(_settings);
                     _videoBridge?.EmitEvent("video_settings_changed", VideoSettingsPayload());
                 }
+                break;
+            case "video_screenshot_format":
+            {
+                var f = Str(args, "value");
+                _settings.VideoScreenshotFormat = f is "jpg" or "webp" or "bmp" ? f : "png";
+                SettingsService.Save(_settings);
+                break;
+            }
+            case "video_screenshot_png_compression":
+            case "video_screenshot_jpeg_quality":
+            case "video_screenshot_webp_quality":
+                if (args.TryGetProperty("value", out var sv) && sv.TryGetInt32(out var sn))
+                {
+                    var shotKey = Str(args, "key");
+                    if (shotKey == "video_screenshot_png_compression") _settings.VideoScreenshotPngCompression = Math.Clamp(sn, 0, 9);
+                    else if (shotKey == "video_screenshot_jpeg_quality") _settings.VideoScreenshotJpegQuality = Math.Clamp(sn, 1, 100);
+                    else _settings.VideoScreenshotWebpQuality = Math.Clamp(sn, 1, 100);
+                    SettingsService.Save(_settings);
+                }
+                break;
+            case "video_screenshot_webp_lossless":
+                _settings.VideoScreenshotWebpLossless = Bool(args, "value");
+                SettingsService.Save(_settings);
+                break;
+            case "video_screenshot_folder":
+                _settings.VideoScreenshotFolder = (Str(args, "value") ?? "").Trim();
+                SettingsService.Save(_settings);
                 break;
             case "video_window_always_on_top":
                 _settings.VideoWindowAlwaysOnTop = Bool(args, "value");
@@ -1514,8 +1547,10 @@ public partial class MainWindow : Window
         bridge.Register("get_startup_folder", _ => (object?)ResolveStartupFolder()); // 互換用（未使用）
         bridge.Register("pick_folder", _ =>
         {
-            var dlg = new Microsoft.Win32.OpenFolderDialog { Title = "起動時に開くフォルダを選択" };
-            return dlg.ShowDialog(this) == true ? (object?)dlg.FolderName : null;
+            var dlg = new Microsoft.Win32.OpenFolderDialog { Title = "フォルダを選択" };
+            // 設定ウィンドウを親にする（メインウィンドウを表示していないときは親にできない）。
+            Window? owner = _settingsWindow != null ? _settingsWindow : (_mainShown ? this : null);
+            return (owner != null ? dlg.ShowDialog(owner) : dlg.ShowDialog()) == true ? (object?)dlg.FolderName : null;
         });
         bridge.Register("get_file_info", args => (object?)ListingService.GetFileInfo(Str(args, "path")));
         // アドレスバー手入力の解決：フォルダー / 圧縮ファイル / 該当なし を判定して返す。
@@ -1978,6 +2013,22 @@ public partial class MainWindow : Window
                 };
             });
             b.Register("close_video", _ => { win.Close(); return (object?)null; });
+            // スクリーンショット（動画そのものの解像度）。形式・圧縮・保存先は設定に従う。
+            b.Register("video_screenshot", async _ =>
+            {
+                try
+                {
+                    var saved = await player.ScreenshotAsync(_settings.VideoScreenshotFormat,
+                        _settings.VideoScreenshotJpegQuality, _settings.VideoScreenshotWebpQuality,
+                        _settings.VideoScreenshotWebpLossless, _settings.VideoScreenshotPngCompression,
+                        _settings.VideoScreenshotFolder);
+                    return (object?)new { ok = true, path = saved };
+                }
+                catch (Exception ex)
+                {
+                    return (object?)new { ok = false, message = ex.Message };
+                }
+            });
             // 左上の「メインウィンドウを開く」ボタン。
             b.Register("show_main_window", args =>
             {

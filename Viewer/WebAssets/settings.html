@@ -205,6 +205,49 @@
         <p class="hint">既定は ←→ キーが「少し」、Shift+←→ が「普通」、Ctrl+←→ が「大きく」です。ショートカット設定で変更できます。</p>
         <p class="hint">音量・ミュート状態と、ウィンドウの位置・サイズは自動で記憶されます。</p>
 
+        <!-- スクリーンショット -->
+        <h2 class="sub-head">スクリーンショット</h2>
+        <p class="hint">表示中のフレームを、ウィンドウの大きさではなく動画そのものの解像度で保存します（既定のキーは S。ショートカット設定で変更できます）。</p>
+        <div class="field">
+          <div class="row">
+            <span class="sel-label">保存形式</span>
+            <select id="video_screenshot_format">
+              <option value="png">PNG（劣化なし）</option>
+              <option value="jpg">JPEG</option>
+              <option value="webp">WebP</option>
+              <option value="bmp">BMP（無圧縮）</option>
+            </select>
+          </div>
+          <div class="row" data-shot="png">
+            <span class="sel-label">圧縮レベル</span>
+            <input type="number" id="video_screenshot_png_compression" class="num-input" min="0" max="9" />
+            <span class="unit">0〜9（大きいほどファイルが小さく、保存に時間がかかります。画質は変わりません）</span>
+          </div>
+          <div class="row" data-shot="jpg">
+            <span class="sel-label">品質</span>
+            <input type="number" id="video_screenshot_jpeg_quality" class="num-input" min="1" max="100" />
+            <span class="unit">1〜100（大きいほど高画質で、ファイルが大きくなります）</span>
+          </div>
+          <label class="row" data-shot="webp">
+            <input type="checkbox" id="video_screenshot_webp_lossless" />
+            <span>劣化なし（可逆圧縮）で保存する</span>
+          </label>
+          <div class="row" data-shot="webp" id="video_screenshot_webp_quality_row">
+            <span class="sel-label">品質</span>
+            <input type="number" id="video_screenshot_webp_quality" class="num-input" min="1" max="100" />
+            <span class="unit">1〜100（大きいほど高画質で、ファイルが大きくなります）</span>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label">保存先</div>
+          <div class="row">
+            <input type="text" id="video_screenshot_folder" class="path-input" placeholder="動画と同じフォルダー" readonly />
+            <button id="video_screenshot_pick" class="btn">参照…</button>
+            <button id="video_screenshot_clear" class="btn">動画と同じフォルダーにする</button>
+          </div>
+          <p class="hint">ファイル名は「動画の名前_時-分-秒.ミリ秒」になります。</p>
+        </div>
+
         <!-- 再生品質 -->
         <h2 class="sub-head">再生品質</h2>
         <div class="field">

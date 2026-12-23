@@ -563,6 +563,20 @@
     vid.currentTime = Math.max(0, Math.min(max, vid.currentTime + sec));
     showHint((sec >= 0 ? '+' : '−') + Math.abs(sec) + ' 秒');
   }
+  // 1 フレームだけ進める / 戻す（mpv 側で一時停止になる）。
+  function frameStep(back) {
+    if (!current) return;
+    invoke('mpv_frame_step', { back: !!back }).catch(() => {});
+    showHint(back ? '1 フレーム戻る' : '1 フレーム進む');
+  }
+  // いまのフレームを、動画そのものの解像度で保存する（形式・保存先は設定に従う）。
+  function takeScreenshot() {
+    if (!current) return;
+    invoke('video_screenshot').then((r) => {
+      if (r && r.ok) showHint('保存しました: ' + baseName(r.path));
+      else showHint('スクリーンショットを保存できませんでした');
+    }).catch(() => showHint('スクリーンショットを保存できませんでした'));
+  }
   function setVolume(v) {
     vid.muted = false;
     vid.volume = Math.max(0, Math.min(1, v));
@@ -604,6 +618,9 @@
       'video.seek_back_medium': () => seekBy(-seekSecondsMedium),
       'video.seek_forward_large': () => seekBy(seekSecondsLarge),
       'video.seek_back_large': () => seekBy(-seekSecondsLarge),
+      'video.frame_forward': () => frameStep(false),
+      'video.frame_back': () => frameStep(true),
+      'video.screenshot': () => takeScreenshot(),
       'video.next_video': () => stepVideo(1),
       'video.prev_video': () => stepVideo(-1),
       'video.volume_up': () => setVolume(vid.volume + 0.05),

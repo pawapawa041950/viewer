@@ -39,6 +39,13 @@
   const videoSeekSeconds = document.getElementById('video_seek_seconds');
   const videoSeekSecondsMedium = document.getElementById('video_seek_seconds_medium');
   const videoSeekSecondsLarge = document.getElementById('video_seek_seconds_large');
+  const shotFormat = document.getElementById('video_screenshot_format');
+  const shotPng = document.getElementById('video_screenshot_png_compression');
+  const shotJpeg = document.getElementById('video_screenshot_jpeg_quality');
+  const shotWebp = document.getElementById('video_screenshot_webp_quality');
+  const shotWebpRow = document.getElementById('video_screenshot_webp_quality_row');
+  const shotWebpLossless = document.getElementById('video_screenshot_webp_lossless');
+  const shotFolder = document.getElementById('video_screenshot_folder');
   const videoPresetRadios = Array.from(document.querySelectorAll('input[name="video_quality_preset"]'));
   // 再生品質の個別項目（要素 id = 設定キー）と、キーが無いときの既定値（「標準」相当）。
   const videoQualityDefaults = {
@@ -115,6 +122,13 @@
     videoSeekSeconds.value = (typeof s.video_seek_seconds === 'number') ? s.video_seek_seconds : 5;
     videoSeekSecondsMedium.value = (typeof s.video_seek_seconds_medium === 'number') ? s.video_seek_seconds_medium : 13;
     videoSeekSecondsLarge.value = (typeof s.video_seek_seconds_large === 'number') ? s.video_seek_seconds_large : 58;
+    shotFormat.value = s.video_screenshot_format || 'png';
+    shotPng.value = (typeof s.video_screenshot_png_compression === 'number') ? s.video_screenshot_png_compression : 7;
+    shotJpeg.value = (typeof s.video_screenshot_jpeg_quality === 'number') ? s.video_screenshot_jpeg_quality : 90;
+    shotWebp.value = (typeof s.video_screenshot_webp_quality === 'number') ? s.video_screenshot_webp_quality : 90;
+    shotWebpLossless.checked = !!s.video_screenshot_webp_lossless;
+    shotFolder.value = s.video_screenshot_folder || '';
+    syncShotRows();
     if (videoQualitySeq === 0) applyVideoQuality(s); // 読み込み中に変更されていたら変更後の再読込に任せる
   }).catch(() => {});
 
@@ -163,6 +177,41 @@
   bindSeekSeconds(videoSeekSeconds, 'video_seek_seconds');
   bindSeekSeconds(videoSeekSecondsMedium, 'video_seek_seconds_medium');
   bindSeekSeconds(videoSeekSecondsLarge, 'video_seek_seconds_large');
+
+  // スクリーンショット：選んだ形式に関係する項目だけを表示する。
+  function syncShotRows() {
+    const f = shotFormat.value;
+    document.querySelectorAll('[data-shot]').forEach((el) => { el.style.display = el.dataset.shot === f ? '' : 'none'; });
+    if (f === 'webp' && shotWebpLossless.checked) shotWebpRow.style.display = 'none'; // 可逆のとき品質は使わない
+  }
+  function bindShotNumber(el, key, min, max) {
+    el.addEventListener('change', () => {
+      let v = parseInt(el.value, 10);
+      if (!(v >= min)) v = min;
+      if (v > max) v = max;
+      el.value = v;
+      invoke('set_setting', { key, value: v }).catch(() => {});
+    });
+  }
+  shotFormat.addEventListener('change', () => {
+    syncShotRows();
+    invoke('set_setting', { key: 'video_screenshot_format', value: shotFormat.value }).catch(() => {});
+  });
+  bindShotNumber(shotPng, 'video_screenshot_png_compression', 0, 9);
+  bindShotNumber(shotJpeg, 'video_screenshot_jpeg_quality', 1, 100);
+  bindShotNumber(shotWebp, 'video_screenshot_webp_quality', 1, 100);
+  shotWebpLossless.addEventListener('change', () => {
+    syncShotRows();
+    invoke('set_setting', { key: 'video_screenshot_webp_lossless', value: shotWebpLossless.checked }).catch(() => {});
+  });
+  function setShotFolder(path) {
+    shotFolder.value = path;
+    invoke('set_setting', { key: 'video_screenshot_folder', value: path }).catch(() => {});
+  }
+  document.getElementById('video_screenshot_pick').addEventListener('click', () => {
+    invoke('pick_folder').then((path) => { if (path) setShotFolder(path); }).catch(() => {});
+  });
+  document.getElementById('video_screenshot_clear').addEventListener('click', () => setShotFolder(''));
 
   // 再生品質。保存後に読み直し、プリセット → 個別項目、個別項目 → プリセットの連動を表示に反映する。
   // 続けて変更されたときは最後の変更の再読込だけを反映する。保存に失敗したときも実際の値に戻す。

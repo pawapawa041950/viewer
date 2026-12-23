@@ -514,14 +514,14 @@
     }
 
     // ─── Conflict checking ─────────────────────────────────────────────
-    // Shortcut: globally unique across all categories.
-    // Mouse / Gesture: unique within a category.
+    // Shortcut / Mouse / Gesture: unique within a category (= one window or pane).
+    // The same key may be assigned in different categories: each window dispatches
+    // only within its own category (shortcut-dispatch.js), so they never collide.
     function findConflict(editing, newValue, kind) {
       if (!newValue) return null;
       for (const other of items) {
         if (other.id === editing.id) continue;
         if (other[kind] !== newValue) continue;
-        if (kind === "shortcut") return other;            // globally unique
         if (other.category === editing.category) return other; // per-category
       }
       return null;
@@ -529,7 +529,7 @@
 
     function showConflict(conflict, kind) {
       const labels = {
-        shortcut: ["ショートカット", "ショートカットはアプリ全体で 1 つのアクションにしか割り当てられません。"],
+        shortcut: ["ショートカット", "ショートカットは同じカテゴリ内で重複して割り当てられません（別のカテゴリなら同じキーを使えます）。"],
         mouse:    ["マウス操作",     "マウス操作は同じカテゴリ内で重複して割り当てられません。"],
         gesture:  ["マウスジェスチャー", "マウスジェスチャーは同じカテゴリ内で重複して割り当てられません。"],
       };

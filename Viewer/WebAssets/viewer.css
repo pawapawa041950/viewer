@@ -128,6 +128,9 @@ body { display: flex; flex-direction: row; }
   border-color: rgba(160, 200, 255, 0.85);
 }
 
+/* メインウィンドウを開くボタン（詳細ボタンの下。意匠は詳細ボタンと同じ） */
+.detail-btn.main-win-btn { top: 220px; }
+
 /* 表示メニュー ボタン（左上・半透明・マウス移動時のみフェード表示） */
 .layout-btn {
   position: absolute;

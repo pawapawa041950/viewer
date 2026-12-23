@@ -21,6 +21,7 @@
     panY: 0,
     rotation: 0,       // 表示の回転角（0/90/180/270・時計回り）
     endMarker: true,   // 末尾ラベル「フォルダ末尾」を表示＆サイクルに含めるか（設定で切替）
+    noList: false,     // 一覧なしで開いた（メディアのウィンドウだけで起動）。1 枚だけで、末尾ラベルも出さない
     loop: true,        // 末尾→先頭へ循環するか（設定で切替。OFF なら端で止まる）
     preload: 3,        // 表示範囲の前後を何枚先読みするか（設定で変更・0で無効）
     fullscreen: false,
@@ -47,13 +48,16 @@
     preloadAround();
   }
 
+  // 末尾ラベルを並びに含めるか。一覧なしで開いた 1 枚だけの表示では「フォルダ末尾」は出さない。
+  function markerOn() { return state.endMarker && !state.noList; }
+
   // 表示範囲の前後 state.preload 枚を先読み（Image を生成して保持＝メモリに載せておく）。
   // 表示時に同じ URL の <img> が即描画できる。preload=0 で無効。
   const preloadCache = new Map(); // url -> Image（参照を保持してキャッシュさせる）
   function preloadAround() {
     const len = state.images.length;
     if (len === 0 || state.preload <= 0) return;
-    const total = len + (state.endMarker ? 1 : 0);
+    const total = len + (markerOn() ? 1 : 0);
     const wanted = new Set();
     for (let k = 1; k <= state.preload; k++) {
       const after = (((state.index + state.count - 1 + k) % total) + total) % total;
@@ -173,14 +177,14 @@
   function buildCells(relayout) {
     currentCells = [];
     const len = state.images.length;
-    const total = len + (state.endMarker ? 1 : 0);
+    const total = len + (markerOn() ? 1 : 0);
     if (total === 0) return;
     // count ぶんだけ循環生成（画像・マーカーが総数より多ければ重複して表示する）。
     for (let i = 0; i < state.count; i++) {
       const pos = (((state.index + i) % total) + total) % total;
       const cell = document.createElement('div');
       cell.className = 'cell';
-      if (state.endMarker && pos === len) {
+      if (markerOn() && pos === len) {
         // 末尾マーカーのセル
         const m = document.createElement('div');
         m.className = 'end-marker';
@@ -368,7 +372,7 @@
     const len = state.images.length;
     if (len === 0) return;
     // 末尾ラベル有効時は末尾ラベル(index===len)も1つの位置として扱う。
-    const total = len + (state.endMarker ? 1 : 0);
+    const total = len + (markerOn() ? 1 : 0);
     let next;
     if (state.loop) {
       // …→最後の画像→末尾ラベル→最初の画像→… と循環（先頭からの戻りも末尾ラベルへ）。
@@ -400,6 +404,7 @@
     if (typeof vs.trim === 'boolean') state.trimMode = vs.trim ? state.trimMode : 'none'; // 旧bool互換
     if (typeof vs.crop_penalty === 'number') state.cropPenalty = Math.max(0, Math.min(vs.crop_penalty, 5));
     if (typeof vs.end_marker === 'boolean') state.endMarker = vs.end_marker;
+    if (typeof vs.no_list === 'boolean') state.noList = vs.no_list;       // 開くたびにホストが指定
     if (typeof vs.loop === 'boolean') state.loop = vs.loop;                 // 末尾→先頭の循環
     if (typeof vs.preload === 'number') state.preload = Math.max(0, Math.min(vs.preload | 0, 50)); // 前後先読み枚数
     render();
@@ -567,20 +572,37 @@
   const layoutBtn = document.getElementById('layoutBtn');
   const layoutMenu = document.getElementById('layoutMenu');
   const detailBtn = document.getElementById('detailBtn');
+  const mainWinBtn = document.getElementById('mainWinBtn');
   let controlsHideTimer = null;
   function revealControls() {
     if (countControls) countControls.classList.add('show');
     if (layoutBtn) layoutBtn.classList.add('show');
     if (detailBtn) detailBtn.classList.add('show');
+    if (mainWinBtn) mainWinBtn.classList.add('show');
     clearTimeout(controlsHideTimer);
     controlsHideTimer = setTimeout(() => {
       if (layoutMenu && !layoutMenu.classList.contains('hidden')) return; // メニュー展開中は隠さない
       if (countControls) countControls.classList.remove('show');
       if (layoutBtn) layoutBtn.classList.remove('show');
       if (detailBtn) detailBtn.classList.remove('show');
+      if (mainWinBtn) mainWinBtn.classList.remove('show');
     }, 2200);
   }
   window.addEventListener('mousemove', revealControls);
+
+  // メインウィンドウを開き、この画像があるフォルダー（書庫内なら書庫）のタブを出す。
+  // 以後はそのタブの一覧が、前後の画像の並びになる。
+  if (mainWinBtn) {
+    mainWinBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const im = currentImage();
+      if (!im) return;
+      invoke('show_main_window', {
+        path: im.path || '', archivePath: im.archive_path || '', innerPath: im.inner_path || '',
+      }).catch(() => {});
+      revealControls();
+    });
+  }
 
   // 詳細ペインの表示ON/OFFボタン。
   if (detailBtn) {
@@ -806,6 +828,7 @@
       const images = p.paths.map((path) => ({ path, name: (path.split(/[\\/]/).pop() || '') }));
       let idx = curPath ? images.findIndex((im) => im.path === curPath) : -1;
       if (idx < 0) idx = Math.min(state.index, Math.max(0, images.length - 1));
+      state.noList = false; // 一覧の並びを受け取った（メインウィンドウを開いた）ので、以後は通常どおり
       setImages(images, idx);
     });
   }

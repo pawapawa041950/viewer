@@ -179,6 +179,10 @@
     revealUi();
   });
   detailBtn.addEventListener('click', toggleOverlay);
+  // メインウィンドウを開き、この動画があるフォルダーのタブを出す（以後はその一覧が前後の動画の並びになる）。
+  document.getElementById('mainWinBtn').addEventListener('click', () => {
+    invoke('show_main_window', { path: current ? current.path : '' }).catch(() => {});
+  });
 
   // ---- 再生モード（ループ / 連続再生 の独立した 2 つの On/Off トグル）----
   // ループ On  / 連続 Off : 同じ動画を繰り返す（mpv の loop-file でギャップ最小）

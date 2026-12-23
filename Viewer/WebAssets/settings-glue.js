@@ -22,6 +22,7 @@
   const defaultShowUnsupported = document.getElementById('default_show_unsupported');
   const syncListSel = document.getElementById('sync_list_selection');
   const syncTreeSel = document.getElementById('sync_tree_selection');
+  const openMediaOnly = document.getElementById('open_media_only');
   const showArchivesInTree = document.getElementById('show_archives_in_tree');
   const startupRadios = Array.from(document.querySelectorAll('input[name="startup_mode"]'));
   const startupFolder = document.getElementById('startup_folder');
@@ -94,6 +95,7 @@
     defaultShowUnsupported.checked = s.default_show_unsupported !== false;
     syncListSel.checked = !!s.sync_list_selection;
     syncTreeSel.checked = !!s.sync_tree_selection;
+    openMediaOnly.checked = !!s.open_media_only;
     showArchivesInTree.checked = !!s.show_archives_in_tree;
     const mode = s.startup_mode || 'last';
     startupRadios.forEach((r) => { r.checked = r.value === mode; });
@@ -139,6 +141,7 @@
   });
   bindCheckbox(syncListSel, 'sync_list_selection');
   bindCheckbox(syncTreeSel, 'sync_tree_selection');
+  bindCheckbox(openMediaOnly, 'open_media_only');
   bindCheckbox(showArchivesInTree, 'show_archives_in_tree');
   bindCheckbox(loopNav, 'loop_navigation');
   bindCheckbox(imgAlwaysOnTop, 'image_window_always_on_top');

@@ -18,15 +18,17 @@ namespace Viewer;
 public partial class App : Application
 {
     // ユーザー単位で一意にする（別ユーザーのセッションとは干渉しない）。
-    private static readonly string InstanceKey = "Viewer.SingleInstance." + Environment.UserName;
+    // デバッグ版は別扱いにする（使用中の配布版へ引数を転送してしまい、デバッグ版が起動しないのを防ぐ）。
+    private static readonly string InstanceKey = "Viewer.SingleInstance." + Environment.UserName
+#if DEBUG
+        + ".Debug"
+#endif
+        ;
     private static readonly string MutexName = InstanceKey + ".Mutex";
     private static readonly string PipeName = InstanceKey + ".Pipe";
 
     private Mutex? _mutex;
     private CancellationTokenSource? _pipeCts;
-
-    /// <summary>起動時にファイルが渡された場合のパス（cold start 用）。MainWindow が消費する。</summary>
-    public string? PendingOpenPath { get; private set; }
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -41,8 +43,12 @@ public partial class App : Application
             return;
         }
 
-        PendingOpenPath = arg;
-        base.OnStartup(e);          // StartupUri で MainWindow を生成
+        base.OnStartup(e);
+        // メインウィンドウは必ず作るが、表示するかどうかは MainWindow.Start が決める
+        // （設定「メディアのウィンドウだけを開く」が有効でメディアを渡されたときは表示しない）。
+        var main = new MainWindow();
+        MainWindow = main;
+        main.Start(arg);
         StartPipeServer();          // 2 個目以降からの引数を待ち受ける
     }
 

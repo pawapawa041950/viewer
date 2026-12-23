@@ -462,6 +462,7 @@
     notifySelectionToHost([], currentArchive);
 
     applyTagFilterDom(); // 再構築した DOM にタグフィルターを再適用（仕様 §7）
+    listRendered = true;
     notifyViewerLists(); // 開いているビューワの画像リストを最新の一覧に追従（増減を反映・仕様 §4.5）
     loadThumbnails(imageItems, myLoad);
     // 動画＝シェルサムネイル（配信側が生成）。バッジ＋右下サムネの thumb-host 方式。
@@ -551,6 +552,7 @@
     if (survivors.length !== prevSel.length || replaced) FileList.setSelection(survivors);
 
     applyTagFilterDom();
+    listRendered = true;
     notifyViewerLists();
     loadThumbnails(imageItems, myLoad);
     loadThumbHosts(videoItems, myLoad, null,
@@ -595,7 +597,11 @@
   // 開いているビューワへ、現在表示中（タグフィルター適用後・ソート順）の画像／動画集合を通知する。
   // 画像ウィンドウ側は同じフォルダーの更新のみ受け入れる（別フォルダーへ移動した一覧は無視）。
   // 動画ウィンドウ側は連続再生のプレイリストとして使う。
+  // まだ一度も一覧を描画していない間（タブを開いた直後のタグフィルター初期化など）は通知しない。
+  // 空の並びを送ると、このタブを元にしているビューワの表示が空になってしまう。
+  let listRendered = false;
   function notifyViewerLists() {
+    if (!listRendered) return;
     invoke('update_viewer_images', { paths: visibleImagePaths() }).catch(() => {});
     invoke('update_viewer_videos', { paths: visibleVideoPaths() }).catch(() => {});
   }
@@ -883,6 +889,12 @@
       let target = null;
       grid.querySelectorAll('.file-item').forEach((el) => { if (el.dataset.path === p) target = el; });
       if (target) { FileList.setSelection([p]); target.scrollIntoView({ block: 'nearest' }); }
+    });
+    // メディアのウィンドウの「メインウィンドウを開く」でこのタブが選ばれたとき、いまの並びを
+    // もう一度通知する（ウィンドウ側の前後移動の並びになる）。まだ一覧を描画していなければ、
+    // 読み込み後の描画で通知される（notifyViewerLists 側で見送る）。
+    window.__TAURI__.event.listen('request_viewer_lists', () => {
+      notifyViewerLists();
     });
     // メニューバーで表示設定が変わったら反映（アイコンサイズ／ソート）。
     window.__TAURI__.event.listen('view_settings_changed', (e) => {

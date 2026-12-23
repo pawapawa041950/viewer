@@ -130,6 +130,8 @@ public sealed class AppSettings
     public bool FolderThumbnails { get; set; } = true;      // フォルダのサムネイル（直下1枚目）
     public bool ArchiveThumbnails { get; set; } = true;     // 圧縮ファイルのサムネイル（中の1枚目）
     public bool SyncListSelection { get; set; } = true;     // 表示している画像をファイル一覧上で選択する
+    // 画像・動画ファイルを指定して起動したとき、メインウィンドウを出さずにメディアのウィンドウだけを開く
+    public bool OpenMediaOnly { get; set; } = false;
     public bool SyncTreeSelection { get; set; } = true;     // 開いているフォルダをツリーで選択する
     public bool ShowArchivesInTree { get; set; } = true;    // フォルダツリー：圧縮ファイルを表示する
 }

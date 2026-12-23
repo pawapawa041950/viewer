@@ -57,16 +57,20 @@ public partial class MainWindow : Window
         public DispatcherTimer? Resuspend;  // 裏タブを変更通知で一時復帰させた後の再サスペンド用
         public bool Suspended;               // 非アクティブ時に CoreWebView2 をサスペンド中か
         public bool Closed;                  // 破棄済み（以後の遅延コールバックを無効化）
+        // メディアのウィンドウの「メインウィンドウを開く」で、一覧に出たら選択したいファイル。
+        public string? PendingSelect;
+        public DateTime PendingSelectUntil;
     }
 
     // 画像ウィンドウの束（単一モード＝共有1個 / タブ別モード＝タブごと）。
-    // OwnerTab は逆方向ルーティング（viewer→一覧の選択同期）の宛先。
+    // OwnerTab は逆方向ルーティング（viewer→一覧の選択同期）の宛先。メディアのウィンドウだけで
+    // 開いた画像ウィンドウはタブを持たない（null。前後の画像へは移動できない）。
     private sealed class ImageHost
     {
         public ImageWindow Window = default!;
         public IpcBridge? Bridge;
         public object? PendingPayload;
-        public TabContext OwnerTab = default!;
+        public TabContext? OwnerTab;
     }
 
     private readonly List<TabContext> _tabs = new();
@@ -94,6 +98,18 @@ public partial class MainWindow : Window
     private string? _pendingVideoPath;
     // 連続再生用のプレイリスト（一覧ペインの表示順＝ソート/タグフィルター適用後の動画パス群）。
     private string[] _pendingVideoPaths = Array.Empty<string>();
+    // プレイリストの元になっている一覧のタブ。メディアのウィンドウだけで開いた動画は null
+    // （＝前後の動画が無い）。ほかのタブの一覧の更新でプレイリストが入れ替わらないようにする。
+    private TabContext? _videoListTab;
+
+    // ---- 起動の状態 ----
+    // メインウィンドウは、設定「メディアのウィンドウだけを開く」でメディアを渡されたときは
+    // 表示しない（作るだけ）。そのメディアのウィンドウを全部閉じるとアプリを終了する。
+    private bool _mainShown;                 // メインウィンドウを表示したか
+    private readonly TaskCompletionSource _mainReady = new(); // ツリー・タブの初期化が終わったか
+    private string? _startupPath;            // 表示時に開くパス（起動引数。1 回だけ使う）
+    private bool _startupNoDefaultTab;       // 表示時に既定のタブを作らない（呼び出し側がタブを作る）
+    private Task? _coreInit;                 // WebView2 環境の初期化（メインウィンドウの表示とは独立）
 
     // ショートカット編集ウィンドウ（仕様 §8：単一インスタンス）。
     private ShortcutsWindow? _shortcutsWindow;
@@ -153,6 +169,28 @@ public partial class MainWindow : Window
 
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        // 一度も表示していない（メディアのウィンドウだけで起動した）ときは、ウィンドウ配置や
+        // タブ構成を保存しない（保存済みのタブを空で上書きしないため）。
+        if (_mainShown) SaveMainWindowState();
+
+        // タブの監視を停止（残留ハンドル防止）。
+        foreach (var t in _tabs) { t.Watcher?.Dispose(); t.FsDebounce?.Stop(); t.Resuspend?.Stop(); }
+
+        // 画像ウィンドウ（単一/タブ別・裏タブ分も含む）をメインウィンドウに追随して閉じる。
+        // ShutdownMode 既定（OnLastWindowClose）のため、残すとアプリが終了しない。
+        // Close() 経由なので各ウィンドウの位置保存（SaveImageWindowBounds）は従来どおり動く。
+        foreach (var h in AllImageHosts().ToList())
+        {
+            try { h.Window.Close(); } catch { /* 破棄済みは無視 */ }
+        }
+        // 動画ウィンドウも追随して閉じる（残すとアプリが終了しない）。
+        try { _videoWindow?.Close(); } catch { /* 破棄済みは無視 */ }
+        try { _settingsWindow?.Close(); } catch { /* 破棄済みは無視 */ }
+        try { _shortcutsWindow?.Close(); } catch { /* 破棄済みは無視 */ }
+    }
+
+    private void SaveMainWindowState()
+    {
         // 表示設定（_settings の表示系）は維持しつつ、ウィンドウ配置を更新して保存。
         if (WindowState == WindowState.Maximized)
         {
@@ -174,19 +212,18 @@ public partial class MainWindow : Window
         var lastFolder = _activeTab?.CurrentFolder; // 互換：単一フォルダも保持
         if (!string.IsNullOrEmpty(lastFolder)) _settings.LastFolder = lastFolder;
         SettingsService.Save(_settings);
+    }
 
-        // タブの監視を停止（残留ハンドル防止）。
-        foreach (var t in _tabs) { t.Watcher?.Dispose(); t.FsDebounce?.Stop(); t.Resuspend?.Stop(); }
-
-        // 画像ウィンドウ（単一/タブ別・裏タブ分も含む）をメインウィンドウに追随して閉じる。
-        // ShutdownMode 既定（OnLastWindowClose）のため、残すとアプリが終了しない。
-        // Close() 経由なので各ウィンドウの位置保存（SaveImageWindowBounds）は従来どおり動く。
-        foreach (var h in AllImageHosts().ToList())
+    /// <summary>メインウィンドウを表示していない状態で、メディアのウィンドウ（と設定画面など）が
+    /// すべて閉じられたらアプリを終了する。</summary>
+    private void ExitIfNoWindowLeft()
+    {
+        Dispatcher.BeginInvoke(() =>
         {
-            try { h.Window.Close(); } catch { /* 破棄済みは無視 */ }
-        }
-        // 動画ウィンドウも追随して閉じる（残すとアプリが終了しない）。
-        try { _videoWindow?.Close(); } catch { /* 破棄済みは無視 */ }
+            if (_mainShown) return;
+            if (_videoWindow != null || _settingsWindow != null || _shortcutsWindow != null || AllImageHosts().Any()) return;
+            Close();
+        });
     }
 
     // ---- メニュー（ファイル/ツール/ヘルプ）----
@@ -202,9 +239,9 @@ public partial class MainWindow : Window
     {
         if (_settingsWindow != null) { _settingsWindow.Activate(); return; }
 
-        var win = new SettingsWindow { Owner = this };
+        var win = new SettingsWindow { Owner = _mainShown ? this : null };
         _settingsWindow = win;
-        win.Closed += (_, _) => { if (ReferenceEquals(_settingsWindow, win)) _settingsWindow = null; };
+        win.Closed += (_, _) => { if (ReferenceEquals(_settingsWindow, win)) _settingsWindow = null; ExitIfNoWindowLeft(); };
         win.Show();
 
         await SetupWebViewAsync(win.View, "settings.html", b => RegisterCommands(b, null));
@@ -221,9 +258,9 @@ public partial class MainWindow : Window
     {
         if (_shortcutsWindow != null) { _shortcutsWindow.Activate(); return; }
 
-        var win = new ShortcutsWindow { Owner = this };
+        var win = new ShortcutsWindow { Owner = _mainShown ? this : null };
         _shortcutsWindow = win;
-        win.Closed += (_, _) => { if (ReferenceEquals(_shortcutsWindow, win)) _shortcutsWindow = null; };
+        win.Closed += (_, _) => { if (ReferenceEquals(_shortcutsWindow, win)) _shortcutsWindow = null; ExitIfNoWindowLeft(); };
         win.Show();
 
         await SetupWebViewAsync(win.View, "shortcuts.html", b => RegisterCommands(b, null));
@@ -268,6 +305,7 @@ public partial class MainWindow : Window
         default_icon_size = _settings.IconSize,
         default_show_unsupported = _settings.ShowUnsupportedFiles,
         sync_list_selection = _settings.SyncListSelection,
+        open_media_only = _settings.OpenMediaOnly,
         sync_tree_selection = _settings.SyncTreeSelection,
         show_archives_in_tree = _settings.ShowArchivesInTree,
         image_window_always_on_top = _settings.ImageWindowAlwaysOnTop,
@@ -420,6 +458,10 @@ public partial class MainWindow : Window
                 _settings.SyncListSelection = Bool(args, "value");
                 SettingsService.Save(_settings);
                 break;
+            case "open_media_only":
+                _settings.OpenMediaOnly = Bool(args, "value");
+                SettingsService.Save(_settings);
+                break;
             case "sync_tree_selection":
                 _settings.SyncTreeSelection = Bool(args, "value");
                 SettingsService.Save(_settings);
@@ -437,7 +479,7 @@ public partial class MainWindow : Window
                 SettingsService.Save(_settings);
                 // 開いている全画像ウィンドウに即時反映（Owner の付け外しで常駐/独立を切替）。
                 foreach (var h in AllImageHosts())
-                    h.Window.Owner = _settings.ImageWindowAlwaysOnTop ? this : null;
+                    h.Window.Owner = MediaOwner(_settings.ImageWindowAlwaysOnTop);
                 break;
             case "video_autoplay":
                 _settings.VideoAutoplay = Bool(args, "value");
@@ -466,7 +508,7 @@ public partial class MainWindow : Window
                 _settings.VideoWindowAlwaysOnTop = Bool(args, "value");
                 SettingsService.Save(_settings);
                 if (_videoWindow != null)
-                    _videoWindow.Owner = _settings.VideoWindowAlwaysOnTop ? this : null;
+                    _videoWindow.Owner = MediaOwner(_settings.VideoWindowAlwaysOnTop);
                 break;
             case "video_quality_preset":
             case "video_hwdec":
@@ -530,10 +572,82 @@ public partial class MainWindow : Window
         return (!string.IsNullOrEmpty(path) && Directory.Exists(path)) ? path : null;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
-    {
-        ApplyTitleBarTheme(); // タイトルバー（フレーム）をクリーム配色に（Windows 11）
+    // ---- 起動 ----
 
+    /// <summary>起動引数を受け取って最初のウィンドウを出す（App から 1 回だけ呼ばれる）。</summary>
+    public void Start(string? arg)
+    {
+        var media = MediaOnlyTarget(arg);
+        if (media != null) { _ = OpenMediaOnlyAsync(media); return; }
+        _startupPath = arg;
+        _ = ShowMainAsync();
+    }
+
+    /// <summary>設定「メディアのウィンドウだけを開く」が有効で、渡されたパスが画像・動画ファイル
+    /// ならそのパスを返す（それ以外は null＝従来どおりメインウィンドウで開く）。</summary>
+    private string? MediaOnlyTarget(string? raw)
+    {
+        if (!_settings.OpenMediaOnly) return null;
+        var path = (raw ?? "").Trim().Trim('"');
+        if (path.Length == 0 || !File.Exists(path) || FileTypes.IsArchive(path)) return null;
+        return FileTypes.IsVideo(path) || FileTypes.IsImage(path) ? path : null;
+    }
+
+    /// <summary>メインウィンドウにタブを追加せず、メディアのウィンドウだけで開く。
+    /// 一覧（タブ）が無いので、前後の画像・動画へは移動できない。</summary>
+    private async Task OpenMediaOnlyAsync(string path)
+    {
+        try
+        {
+            await EnsureCoreAsync();
+            if (FileTypes.IsVideo(path))
+            {
+                _videoListTab = null;
+                _pendingVideoPaths = Array.Empty<string>();
+                await OpenVideoWindowAsync(path);
+                if (_videoWindow != null) RaiseWindow(_videoWindow);
+            }
+            else
+            {
+                var host = await OpenImage(null, path, "", "", Array.Empty<string>());
+                if (host != null) RaiseWindow(host.Window);
+            }
+        }
+        catch
+        {
+            // 開けなかったときに何も表示されないまま残らないよう、メインウィンドウで開き直す。
+            if (!_mainShown)
+            {
+                _startupPath = Path.GetDirectoryName(path);
+                await ShowMainAsync();
+            }
+        }
+    }
+
+    /// <summary>メインウィンドウを（まだなら）表示し、ツリー・タブの初期化が終わるのを待つ。</summary>
+    private Task ShowMainAsync()
+    {
+        if (!_mainShown)
+        {
+            _mainShown = true;
+            Show(); // Loaded → OnLoaded で初期化する
+            // 「メインウィンドウより手前に表示」は、メインウィンドウを表示するまで付けられない。
+            foreach (var h in AllImageHosts()) h.Window.Owner = MediaOwner(_settings.ImageWindowAlwaysOnTop);
+            if (_videoWindow != null) _videoWindow.Owner = MediaOwner(_settings.VideoWindowAlwaysOnTop);
+        }
+        return _mainReady.Task;
+    }
+
+    /// <summary>メディアのウィンドウの Owner（「メインウィンドウより手前に表示」用）。
+    /// 表示していないウィンドウは Owner にできないので、その間は付けない。</summary>
+    private Window? MediaOwner(bool alwaysOnTop) => alwaysOnTop && _mainShown ? this : null;
+
+    /// <summary>WebView2 の環境を用意する。メインウィンドウを表示しなくても使えるよう、
+    /// メインウィンドウの初期化とは分けてある。</summary>
+    private Task EnsureCoreAsync() => _coreInit ??= InitCoreAsync();
+
+    private async Task InitCoreAsync()
+    {
         // WebAssets は同梱コンテンツ（単一 exe では一時展開先）なので BaseDirectory 基準。
         _webAssetsPath = Path.Combine(AppContext.BaseDirectory, "WebAssets");
 
@@ -543,6 +657,19 @@ public partial class MainWindow : Window
         // 背景を透過にした WebView2 を重ねるので、DirectComposition は有効のままにすること
         // （--disable-direct-composition を付けると透過にならず、操作画面が映像の下に隠れる）。
         _env = await CoreWebView2Environment.CreateAsync(null, userData);
+    }
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        try { await InitMainUiAsync(); }
+        finally { _mainReady.TrySetResult(); }
+    }
+
+    private async Task InitMainUiAsync()
+    {
+        ApplyTitleBarTheme(); // タイトルバー（フレーム）をクリーム配色に（Windows 11）
+
+        await EnsureCoreAsync();
 
         BuildShellTree();
 
@@ -563,7 +690,8 @@ public partial class MainWindow : Window
 
         // ファイル関連付けからの起動（引数あり）でも前回タブは復元し、対象は「追加」で開く
         // （過去のタブを消さない）。
-        var pending = (Application.Current as App)?.PendingOpenPath;
+        var pending = _startupPath;
+        _startupPath = null;
 
         // 起動時のタブ復元：StartupMode=="last" かつ前回タブがあれば全タブを復元。
         var restored = false;
@@ -595,7 +723,7 @@ public partial class MainWindow : Window
             // 復元済みタブを残したまま、対象フォルダーを新規タブとして追加し、メディアは専用ウィンドウで開く。
             await OpenFromPathAsync(pending!, isInitial: true);
         }
-        else if (!restored)
+        else if (!restored && !_startupNoDefaultTab)
         {
             await CreateTabAsync(ResolveStartupFolder() ?? "", activate: true);
         }
@@ -606,6 +734,20 @@ public partial class MainWindow : Window
     /// <summary>他インスタンス（2 個目の起動）から転送されたパスを開き、ウィンドウを前面化する。</summary>
     public async Task HandleExternalOpenAsync(string path)
     {
+        // 設定「メディアのウィンドウだけを開く」：メインウィンドウには触れず、メディアだけ開く。
+        var media = MediaOnlyTarget(path);
+        if (media != null) { await OpenMediaOnlyAsync(media); return; }
+
+        if (!_mainShown)
+        {
+            // メディアのウィンドウだけで起動していた：ここで初めてメインウィンドウを出す
+            // （通常の起動と同じく、前回のタブを復元してから渡されたパスを開く）。
+            _startupPath = path;
+            await ShowMainAsync();
+            BringToFront();
+            return;
+        }
+        await _mainReady.Task;
         BringToFront();
         if (!string.IsNullOrEmpty(path)) await OpenFromPathAsync(path, isInitial: false);
     }
@@ -638,6 +780,7 @@ public partial class MainWindow : Window
         if (FileTypes.IsVideo(path))
         {
             await OpenFolderInListAsync(dir, isInitial);
+            _videoListTab = _activeTab;
             var playlist = SafeGetFiles(dir).Where(f => !f.IsDir && f.IsVideo).Select(f => f.Path).ToArray();
             await OpenVideoWindowAsync(path, playlist);
             return;
@@ -681,6 +824,68 @@ public partial class MainWindow : Window
         await CreateTabAsync(archivePath, activate: true);
     }
 
+    /// <summary>メディアのウィンドウを前面へ出す（2 つ目の起動から開いたとき、裏に出ないように）。</summary>
+    private static void RaiseWindow(Window w)
+    {
+        if (w.WindowState == WindowState.Minimized) w.WindowState = WindowState.Normal;
+        w.Activate();
+        w.Topmost = true;
+        w.Topmost = false;
+    }
+
+    /// <summary>メディアのウィンドウの「メインウィンドウを開く」ボタン。メインウィンドウを
+    /// （まだなら）表示して前面に出し、そのメディアがあるフォルダー（書庫内なら書庫）のタブを開く。
+    /// 既に同じ場所のタブがあればそれを選ぶ。以後はそのタブの一覧が、前後の画像・動画の並びになる。</summary>
+    private async Task ShowMainForMediaAsync(string path, string archivePath, string innerPath, ImageHost? imageHost)
+    {
+        var inArchive = !string.IsNullOrEmpty(archivePath);
+        var target = inArchive ? archivePath : (string.IsNullOrEmpty(path) ? "" : Path.GetDirectoryName(path) ?? "");
+        if (!(Directory.Exists(target) || (inArchive && File.Exists(target)))) target = "";
+        var select = inArchive ? innerPath : path;
+
+        if (!_mainShown) _startupNoDefaultTab = true; // タブはこの下で作る
+        await ShowMainAsync();
+        _startupNoDefaultTab = false;
+        BringToFront();
+
+        if (target.Length == 0) { await EnsureBaseTabAsync(); return; }
+
+        // このタブを、ウィンドウの「元の一覧」にする。一覧が最初の通知を出す前に済ませる必要が
+        // あるので、新規タブでは生成直後（WebView2 の初期化前）に呼ぶ。
+        void Adopt(TabContext t)
+        {
+            if (!string.IsNullOrEmpty(select))
+            {
+                t.PendingSelect = select;
+                t.PendingSelectUntil = DateTime.UtcNow.AddSeconds(30);
+            }
+            if (imageHost == null) { _videoListTab = t; return; }
+            if (!_settings.ImageWindowPerTab) { imageHost.OwnerTab = t; return; }
+            // タブ別モード：タブを持たないウィンドウを、このタブのウィンドウにする
+            // （そのタブが既に自分の画像ウィンドウを持っているときは、そのまま）。
+            if (ReferenceEquals(_sharedImageHost, imageHost) && !_tabImageHosts.ContainsKey(t.Id))
+            {
+                _sharedImageHost = null;
+                _tabImageHosts[t.Id] = imageHost;
+                imageHost.OwnerTab = t;
+            }
+        }
+
+        static string Norm(string p) => (p ?? "").TrimEnd('\\', '/');
+        bool Same(TabContext t) => !t.Closed && string.Equals(Norm(t.CurrentFolder), Norm(target), StringComparison.OrdinalIgnoreCase);
+
+        var tab = _activeTab != null && Same(_activeTab) ? _activeTab : _tabs.FirstOrDefault(Same);
+        if (tab == null)
+        {
+            await CreateTabAsync(target, activate: true, onCreated: Adopt);
+            return;
+        }
+        Adopt(tab);
+        if (!ReferenceEquals(tab, _activeTab)) ActivateTab(tab);
+        // 表示済みの一覧には、いまの並びをもう一度通知させる（読み込み中なら読み込み後に自分で通知する）。
+        tab.Bridge?.EmitEvent("request_viewer_lists", null);
+    }
+
     /// <summary>ウィンドウを前面化（最小化からの復帰＋アクティブ化）。</summary>
     private void BringToFront()
     {
@@ -693,7 +898,8 @@ public partial class MainWindow : Window
     }
 
     // ---- タブ管理（中央のファイル一覧。1タブ=1 WebView2・付け替えず Visibility で切替） ----
-    private async Task<TabContext> CreateTabAsync(string initialFolder, bool activate, TabViewState? state = null)
+    private async Task<TabContext> CreateTabAsync(string initialFolder, bool activate, TabViewState? state = null,
+        Action<TabContext>? onCreated = null)
     {
         // activate=false（起動時の復元など）はアクティブにせず初期化だけ行う。Collapsed だと
         // WebView2 が初期化されない（HWND 未生成）ため Hidden で初期化する（描画されない＝
@@ -715,6 +921,7 @@ public partial class MainWindow : Window
         tab.Title = TabTitleFromPath(initialFolder);
         BuildTabChip(tab);
         _tabs.Add(tab);
+        onCreated?.Invoke(tab);
         // 「＋」ボタンの直前に挿入（＋を常に末尾＝最後のタブの右隣に保つ）。
         var insertAt = _newTabButton != null ? TabStripPanel.Children.IndexOf(_newTabButton) : TabStripPanel.Children.Count;
         if (insertAt < 0) insertAt = TabStripPanel.Children.Count;
@@ -1406,6 +1613,7 @@ public partial class MainWindow : Window
         // 動画を開く（動画ウィンドウ・単一インスタンス）。一覧・詳細ペインのどこからでも呼べる。
         bridge.Register("open_video", args =>
         {
+            if (tab != null) _videoListTab = tab; // 以後、このタブの一覧がプレイリストの元
             _ = OpenVideoWindowAsync(Str(args, "path"), StrArray(args, "paths"));
             return (object?)null;
         });
@@ -1418,7 +1626,7 @@ public partial class MainWindow : Window
         bridge.Register("touch_file", args => (object?)FileOpsService.Touch(Str(args, "path")));
 
         // フルのシェルコンテキストメニュー（「一般メニュー」・仕様 §2.3）。カーソル位置に表示。
-        bridge.Register("show_context_menu", args => { ShellContextMenu.Show(StrArray(args, "paths"), Hwnd); return (object?)null; });
+        bridge.Register("show_context_menu", args => { ShellContextMenu.Show(StrArray(args, "paths"), _mainShown ? Hwnd : ActiveOwnerHwnd()); return (object?)null; });
 
         // ショートカット設定（仕様 §8）。shortcuts.json に保存。保存時は全ウィンドウへ
         // 'shortcuts-updated' を配信して shortcut-dispatch.js をライブ再読込させる。
@@ -1547,18 +1755,28 @@ public partial class MainWindow : Window
             });
 
             // タグフィルター変更時に、このタブに紐づく画像ウィンドウの画像リストも更新（仕様 §4.5/§7）。
+            // 共有の画像ウィンドウは、いま元にしているタブ（OwnerTab）の一覧だけに追従させる。
             bridge.Register("update_viewer_images", args =>
             {
+                var paths = StrArray(args, "paths");
                 var host = ImageHostForTab(tab);
-                host?.Bridge?.EmitEvent("filter_images_changed", new { paths = StrArray(args, "paths") });
+                if (host != null && ReferenceEquals(host.OwnerTab, tab))
+                    host.Bridge?.EmitEvent("filter_images_changed", new { paths });
+                SelectPendingInList(tab, bridge, paths);
                 return (object?)null;
             });
 
             // 動画ウィンドウの連続再生プレイリストも一覧に追従させる（ソート変更・フォルダー更新等）。
+            // プレイリストの元になっているタブの一覧だけを反映する（ほかのタブの更新は無関係）。
             bridge.Register("update_viewer_videos", args =>
             {
-                _pendingVideoPaths = StrArray(args, "paths");
-                _videoBridge?.EmitEvent("video_list_changed", new { paths = _pendingVideoPaths });
+                var paths = StrArray(args, "paths");
+                if (ReferenceEquals(_videoListTab, tab))
+                {
+                    _pendingVideoPaths = paths;
+                    _videoBridge?.EmitEvent("video_list_changed", new { paths = _pendingVideoPaths });
+                }
+                SelectPendingInList(tab, bridge, paths);
                 return (object?)null;
             });
 
@@ -1584,11 +1802,26 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>「メインウィンドウを開く」で開いたタブの一覧に、そのメディアが出たら選択する。
+    /// 一覧は描画のたびに表示中のパスを通知してくるので、そこに含まれた時点で選択を送る。</summary>
+    private static void SelectPendingInList(TabContext tab, IpcBridge bridge, string[] paths)
+    {
+        var want = tab.PendingSelect;
+        if (want == null) return;
+        if (DateTime.UtcNow > tab.PendingSelectUntil) { tab.PendingSelect = null; return; }
+        var hit = paths.FirstOrDefault(p => string.Equals(p, want, StringComparison.OrdinalIgnoreCase));
+        if (hit == null) return;
+        tab.PendingSelect = null;
+        bridge.EmitEvent("select_image", new { path = hit });
+    }
+
     // ---- イメージウィンドウ（仕様 §4。単一モード＝全タブ共有1個 / タブ別モード＝タブごと1個） ----
     // <paramref name="visiblePaths"/> は一覧ペインが渡す「現在表示中の画像パス（タグフィルター
     // 適用後・ソート順）」。ビューワの切替/先読みがこの集合だけを巡るよう、これを画像リストの
     // 単一の真実源にする（仕様 §4.5/§7）。空のときのみフォルダー/書庫を直接列挙してフォールバック。
-    private async Task OpenImage(TabContext tab, string path, string archivePath, string innerPath, string[] visiblePaths)
+    // tab が null のとき（メディアのウィンドウだけで開く）は一覧が無いので、その 1 枚だけを渡す
+    // （前後の画像へは移動できない）。
+    private async Task<ImageHost?> OpenImage(TabContext? tab, string path, string archivePath, string innerPath, string[] visiblePaths)
     {
         List<object> images;
         int index;
@@ -1607,11 +1840,13 @@ public partial class MainWindow : Window
         }
         else
         {
-            if (string.IsNullOrEmpty(path)) return;
-            var list = visiblePaths.Length > 0
-                ? visiblePaths
-                : ListingService.GetFiles(Path.GetDirectoryName(path) ?? "")
-                    .Where(f => !f.IsDir && f.IsImage).Select(f => f.Path).ToArray();
+            if (string.IsNullOrEmpty(path)) return null;
+            var list = tab == null
+                ? new[] { path }
+                : visiblePaths.Length > 0
+                    ? visiblePaths
+                    : ListingService.GetFiles(Path.GetDirectoryName(path) ?? "")
+                        .Where(f => !f.IsDir && f.IsImage).Select(f => f.Path).ToArray();
             images = list.Select(p => (object)new { path = p, name = Path.GetFileName(p) }).ToList();
             index = Array.FindIndex(list, p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
         }
@@ -1630,6 +1865,7 @@ public partial class MainWindow : Window
             end_marker = _settings.EndMarker,
             loop = _settings.LoopNavigation,
             preload = _settings.PreloadCount,
+            no_list = tab == null, // 一覧なし（この 1 枚だけ。「フォルダ末尾」も出さない）
         };
 
         // このタブが使う画像ウィンドウを取得（無ければ生成）。単一モードでは共有ウィンドウの
@@ -1648,11 +1884,13 @@ public partial class MainWindow : Window
             host.Window.View.Focus();
             host.Bridge?.EmitEvent("load_images", payload);
         }
+        return host;
     }
 
-    /// <summary>このタブに紐づく画像ウィンドウ（無ければ null）。単一モードは共有、タブ別は辞書。</summary>
-    private ImageHost? ImageHostForTab(TabContext tab)
-        => _settings.ImageWindowPerTab ? _tabImageHosts.GetValueOrDefault(tab.Id) : _sharedImageHost;
+    /// <summary>このタブに紐づく画像ウィンドウ（無ければ null）。単一モードは共有、タブ別は辞書。
+    /// タブを持たないウィンドウ（tab が null）は、モードによらず共有の枠を使う。</summary>
+    private ImageHost? ImageHostForTab(TabContext? tab)
+        => tab != null && _settings.ImageWindowPerTab ? _tabImageHosts.GetValueOrDefault(tab.Id) : _sharedImageHost;
 
     /// <summary>開いている全画像ウィンドウ（ブロードキャスト用）。</summary>
     private IEnumerable<ImageHost> AllImageHosts()
@@ -1679,7 +1917,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var win = new VideoWindow { Owner = _settings.VideoWindowAlwaysOnTop ? this : null };
+        var win = new VideoWindow { Owner = MediaOwner(_settings.VideoWindowAlwaysOnTop) };
         _videoWindow = win;
 
         // 保存済みのサイズ/位置を復元（仕様 §9。画像ウィンドウと同じ流儀）。
@@ -1712,6 +1950,7 @@ public partial class MainWindow : Window
             // WPF の WebView2 はウィンドウを閉じても自動破棄されず、ブラウザ側インスタンス
             // （＝動画・音声の再生）が残り続ける。明示的に Dispose して即時停止・解放する。
             try { win.View.Dispose(); } catch { /* 破棄済みは無視 */ }
+            ExitIfNoWindowLeft();
         };
         win.Show();
 
@@ -1739,6 +1978,12 @@ public partial class MainWindow : Window
                 };
             });
             b.Register("close_video", _ => { win.Close(); return (object?)null; });
+            // 左上の「メインウィンドウを開く」ボタン。
+            b.Register("show_main_window", args =>
+            {
+                _ = ShowMainForMediaAsync(Str(args, "path"), "", "", null);
+                return (object?)null;
+            });
             b.Register("set_video_title", args => { win.Title = Str(args, "title"); return (object?)null; });
             // 音量・ミュートの自動記憶（JS 側が volumechange をデバウンスして呼ぶ）。
             b.Register("set_video_state", args =>
@@ -1769,13 +2014,13 @@ public partial class MainWindow : Window
         view.CoreWebView2.NavigationCompleted += FocusWhenLoaded;
     }
 
-    private async Task<ImageHost> CreateImageHostAsync(TabContext tab, object payload)
+    private async Task<ImageHost> CreateImageHostAsync(TabContext? tab, object payload)
     {
-        var win = new ImageWindow { Owner = _settings.ImageWindowAlwaysOnTop ? this : null };
+        var win = new ImageWindow { Owner = MediaOwner(_settings.ImageWindowAlwaysOnTop) };
         var host = new ImageHost { Window = win, OwnerTab = tab, PendingPayload = payload };
 
         // 単一/タブ別で保管先を分ける。
-        if (_settings.ImageWindowPerTab) _tabImageHosts[tab.Id] = host;
+        if (tab != null && _settings.ImageWindowPerTab) _tabImageHosts[tab.Id] = host;
         else _sharedImageHost = host;
 
         // 保存済みのサイズ/位置を復元（仕様 §4 / §9）。
@@ -1798,6 +2043,7 @@ public partial class MainWindow : Window
             // 動画ウィンドウと同じく、WebView2 を明示的に破棄してブラウザ側インスタンスを解放する
             // （閉じるたびにインスタンスが溜まるリークの防止）。
             try { win.View.Dispose(); } catch { /* 破棄済みは無視 */ }
+            ExitIfNoWindowLeft();
         };
         win.Show();
 
@@ -1901,7 +2147,7 @@ public partial class MainWindow : Window
             {
                 var ap = Str(args, "archivePath");
                 var sel = string.IsNullOrEmpty(ap) ? Str(args, "path") : Str(args, "innerPath");
-                if (!string.IsNullOrEmpty(sel)) host.OwnerTab.Bridge?.EmitEvent("select_image", new { path = sel });
+                if (!string.IsNullOrEmpty(sel)) host.OwnerTab?.Bridge?.EmitEvent("select_image", new { path = sel });
             }
             return (object?)null;
         });
@@ -1914,6 +2160,13 @@ public partial class MainWindow : Window
             // ウィンドウサイズ確定後にビューワへ再レイアウトを通知（画像をフィットし直す）。
             Dispatcher.BeginInvoke(new Action(() => host.Bridge?.EmitEvent("relayout", null)),
                 System.Windows.Threading.DispatcherPriority.Background);
+            return (object?)null;
+        });
+
+        // 左上の「メインウィンドウを開く」ボタン。
+        bridge.Register("show_main_window", args =>
+        {
+            _ = ShowMainForMediaAsync(Str(args, "path"), Str(args, "archivePath"), Str(args, "innerPath"), host);
             return (object?)null;
         });
 

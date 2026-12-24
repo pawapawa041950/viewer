@@ -7,10 +7,10 @@
         Background="#000"
         WindowStartupLocation="CenterScreen">
     <Grid>
-        <!-- mpv の映像（下）に、背景を透過にした WebView2 の操作画面（上）を重ねる -->
-        <video:MpvHost x:Name="VideoHost" />
+        <!-- 映像（下）に、背景を透過にした WebView2 の操作画面（上）を重ねる -->
+        <video:VideoSurfaceHost x:Name="VideoHost" />
         <!-- シークバーのプレビュー用の映像。操作画面の「窓」（透過部分）の位置に合わせて動かす -->
-        <video:MpvHost x:Name="PreviewHost" Visibility="Hidden" Width="16" Height="16"
+        <video:VideoSurfaceHost x:Name="PreviewHost" Visibility="Hidden" Width="16" Height="16"
                        HorizontalAlignment="Left" VerticalAlignment="Top" />
         <wv2:WebView2 x:Name="View" DefaultBackgroundColor="Transparent" />
     </Grid>

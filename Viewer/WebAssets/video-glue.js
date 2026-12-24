@@ -1,12 +1,12 @@
 // 動画ウィンドウ（video.html）のグルー（仕様 §4 の画像ウィンドウを踏襲した簡易版）。
 // 中央に映像（アスペクト比維持でフィット・自前コントロール）、右側に詳細ペイン。
-// 映像はホストの mpv が WebView2 の下の子ウィンドウへ描く。このページは背景を透過にして
-// 操作画面だけを重ね、mpv-video.js のアダプター（<video> 風のオブジェクト）越しに操作する。
+// 映像はホストのプレーヤーが WebView2 の下の子ウィンドウへ描く。このページは背景を透過にして
+// 操作画面だけを重ね、player-video.js のアダプター（<video> 風のオブジェクト）越しに操作する。
 // ズーム/回転/複数表示/送りは無し。メタデータ表示は画像と同じ get_image_details。
 (() => {
   'use strict';
   const invoke = window.invoke;
-  const vid = window.MpvVideo.create(document.getElementById('vid'));
+  const vid = window.PlayerVideo.create(document.getElementById('vid'));
   const errBox = document.getElementById('errBox');
   const errMsg = document.getElementById('errMsg');
   const openExternal = document.getElementById('openExternal');
@@ -81,7 +81,7 @@
   function baseName(p) { return (p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop(); }
   // quiet=true は連続再生による自動切り替え用：コントローラーを表示しない
   // （隠れていれば隠れたまま、表示中ならそのままタイマーに任せる）。
-  // 切り替えの間、mpv は前の動画の最後のフレームを表示したままにするので黒画面は挟まらない。
+  // 切り替えの間、プレーヤーは前の動画の最後のフレームを表示したままにするので黒画面は挟まらない。
   function load(path, paths, quiet) {
     if (Array.isArray(paths)) playlist = paths;
     current = { path };
@@ -99,9 +99,9 @@
   // 再生できないファイルは既定アプリへのフォールバックを出す。
   vid.addEventListener('error', () => {
     if (!current) return;
-    // 再生エンジン（libmpv-2.dll）が無い・読み込めない場合は、その旨をそのまま伝える。
+    // 再生エンジン（FFmpeg の DLL）が無い・読み込めない場合は、その旨をそのまま伝える。
     const msg = vid.errorMessage || '';
-    errMsg.textContent = /libmpv|mpv |見つかりません/.test(msg) ? msg : 'このファイルは再生できません';
+    errMsg.textContent = /FFmpeg|Direct3D|プレーヤー|見つかりません/.test(msg) ? msg : 'このファイルは再生できません';
     errBox.classList.remove('hidden');
   });
   openExternal.addEventListener('click', () => {
@@ -118,7 +118,7 @@
     if (overlayVisible) updateOverlay();
     syncVideoMargin();
   }
-  // 詳細ペインが覆う分だけ、映像を左側の領域に収める（mpv の映像は窓全体に描かれるため）。
+  // 詳細ペインが覆う分だけ、映像を左側の領域に収める（映像は窓全体に描かれるため）。
   function syncVideoMargin() {
     const total = window.innerWidth || 1;
     const w = overlayVisible ? overlayEl.getBoundingClientRect().width + overlayResizer.getBoundingClientRect().width : 0;
@@ -185,7 +185,7 @@
   });
 
   // ---- 再生モード（ループ / 連続再生 の独立した 2 つの On/Off トグル）----
-  // ループ On  / 連続 Off : 同じ動画を繰り返す（mpv の loop-file でギャップ最小）
+  // ループ On  / 連続 Off : 同じ動画を繰り返す（プレーヤー側で先頭へ戻す）
   // ループ Off / 連続 On  : 再生し終わったら一覧の並び順で次の動画へ。最後の動画で停止
   // ループ On  / 連続 On  : 次の動画へ進み、最後の動画が終わったら最初の動画へ戻る
   // 両方 Off             : 単発（終端で停止）
@@ -257,9 +257,9 @@
 
   // ---- A-B リピート（シークバー上の ▼ マーカーで区間指定） ----
   // A-B ボタン / A キーで ON/OFF。ON にすると A=現在位置・B=末尾 でマーカーを出し、
-  // ▼ をドラッグして区間を調整する。区間内は帯で表示。B 点到達で A 点へ戻る（折り返しは mpv が行う）。
+  // ▼ をドラッグして区間を調整する。区間内は帯で表示。B 点到達で A 点へ戻る（折り返しはホストが行う）。
   let abA = null, abB = null;
-  let abSentA = null, abSentB = null; // mpv へ送った区間（同じ値を送り直さないため）
+  let abSentA = null, abSentB = null; // ホストへ送った区間（同じ値を送り直さないため）
   const AB_MIN_GAP = 0.2; // A と B の最小間隔（秒）
   function fmtTime(t) {
     t = Math.max(0, t || 0);
@@ -306,7 +306,7 @@
   abBtn.addEventListener('click', cycleAb);
   // 終端到達時の挙動。A-B リピート中はそれを最優先（B 点が末尾付近で ended が先に来るケース）、
   // それ以外は再生モードに従う（連続再生なら一覧の次の動画へ。ループ On なら末尾から先頭へ戻る）。
-  // ループ On / 連続 Off は mpv の loop-file が効くので ended は発生しない。
+  // ループ On / 連続 Off はプレーヤーが先頭へ戻すので ended は発生しない。
   vid.addEventListener('ended', () => {
     if (abActive()) { vid.currentTime = abA; vid.play().catch(() => {}); return; }
     // 連続再生で次が無い（末尾で停止）ときは、通常の一時停止と同じくコントローラーを出す。
@@ -355,7 +355,7 @@
     return Math.max(0, Math.min(1, ratio)) * duration();
   }
   // ---- シークバーのサムネイルプレビュー（YouTube 風） ----
-  // ホストが 2 つ目の mpv で対象時刻のフレームを小さな子ウィンドウへ描く。子ウィンドウは
+  // ホストが 2 つ目のプレーヤーで対象時刻のフレームを小さな子ウィンドウへ描く。子ウィンドウは
   // このページの下にあるので、ポップアップの中に透過の「窓」（pvHole）を開け、その位置と
   // 大きさをホストへ伝えて重ねる。
   const pvBox = document.getElementById('seekPreview');
@@ -373,7 +373,7 @@
     if (pvWantTime === null || !pvPath || !pvBox.classList.contains('show')) return;
     const t = pvWantTime; pvWantTime = null;
     const r = pvHole.getBoundingClientRect();
-    invoke('mpv_preview', {
+    invoke('player_preview', {
       path: pvPath, time: t, exact: duration() <= PV_EXACT_MAX_SEC,
       x: r.left, y: r.top, w: r.width, h: r.height,
     }).catch(() => {});
@@ -392,7 +392,7 @@
     pvWantTime = null;
     if (!pvBox.classList.contains('show')) return;
     pvBox.classList.remove('show');
-    invoke('mpv_preview_hide').catch(() => {});
+    invoke('player_preview_hide').catch(() => {});
   }
   // ポップアップの水平位置。画面外へはみ出さないよう seek バー幅でクランプする。
   function positionPreview(pct) {
@@ -484,16 +484,10 @@
   playBtn.addEventListener('click', () => playPause());
 
   // 動画面クリック=再生/一時停止、ダブルクリック=全画面（標準コントロールの慣習を踏襲）。
-  // ダブルクリック時に単クリックが 2 回走らないよう、単クリックは少し遅らせて確定する。
-  let clickTimer = null;
-  vid.addEventListener('click', () => {
-    clearTimeout(clickTimer);
-    clickTimer = setTimeout(() => playPause(), 220);
-  });
-  vid.addEventListener('dblclick', () => {
-    clearTimeout(clickTimer);
-    toggleFullscreen();
-  });
+  // 単クリックは待たずにすぐ実行する。ダブルクリックでは click が 2 回届くので、再生/一時停止は
+  // 2 回切り替わって元の状態に戻り、そのあと全画面になる（一瞬だけ切り替わって戻る）。
+  vid.addEventListener('click', () => playPause());
+  vid.addEventListener('dblclick', () => toggleFullscreen());
 
   // 音量：スライダー / ミュートボタン / アイコン。
   const ICON_VOL = 'M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z';
@@ -563,10 +557,10 @@
     vid.currentTime = Math.max(0, Math.min(max, vid.currentTime + sec));
     showHint((sec >= 0 ? '+' : '−') + Math.abs(sec) + ' 秒');
   }
-  // 1 フレームだけ進める / 戻す（mpv 側で一時停止になる）。
+  // 1 フレームだけ進める / 戻す（ホスト側で一時停止になる）。
   function frameStep(back) {
     if (!current) return;
-    invoke('mpv_frame_step', { back: !!back }).catch(() => {});
+    invoke('player_frame_step', { back: !!back }).catch(() => {});
     showHint(back ? '1 フレーム戻る' : '1 フレーム進む');
   }
   // いまのフレームを、動画そのものの解像度で保存する（形式・保存先は設定に従う）。

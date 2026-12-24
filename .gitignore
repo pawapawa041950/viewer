@@ -34,5 +34,14 @@ CLAUDE.md
 # Icon design scratch (mockups; generator script + final app.ico are kept/tracked)
 design/candidates/
 
-# libmpv binary (see README)
-vendor/mpv/libmpv-2.dll
+# FFmpeg binaries (see README)
+vendor/ffmpeg/
+
+# distribution package made by publish (dist/package/Viewer/, dist/Viewer.zip)
+dist/
+
+# build output of prototypes / test apps
+proto/**/bin/
+proto/**/obj/
+proto/**/publish/
+

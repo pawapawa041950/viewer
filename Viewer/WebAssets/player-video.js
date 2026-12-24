@@ -1,12 +1,12 @@
-// mpv（ホスト側の再生エンジン）を <video> 要素に似た形で扱うためのアダプター。
+// ホスト側の再生エンジン（自前のプレーヤー）を <video> 要素に似た形で扱うためのアダプター。
 // 映像そのものはホストが WebView2 の下の子ウィンドウへ描画し、このページは背景を透過にして
 // 操作画面だけを重ねる。video-glue.js は <video> と同じ感覚（currentTime / paused / play() /
 // イベント）でこのオブジェクトを操作する。
 //
 // ホストとのやり取り:
-//   invoke('mpv_load', { path, gen, paused }) / invoke('mpv_seek', { time }) / invoke('mpv_set', { ... })
-//   listen('mpv_state', { gen, time, duration, pause, eof, volume, mute, speed, ... })  変化した項目だけ
-//   listen('mpv_event', { gen, type: 'loaded' | 'restart' | 'error', message })
+//   invoke('player_load', { path, gen, paused }) / invoke('player_seek', { time }) / invoke('player_set', { ... })
+//   listen('player_state', { gen, time, duration, pause, eof, speed, ... })  変化した項目だけ
+//   listen('player_event', { gen, type: 'loaded' | 'restart' | 'error', message })
 (() => {
   'use strict';
 
@@ -14,7 +14,7 @@
     const invoke = window.invoke;
     const bus = new EventTarget();
     const fire = (type) => bus.dispatchEvent(new Event(type));
-    const send = (props) => { invoke('mpv_set', props).catch(() => {}); };
+    const send = (props) => { invoke('player_set', props).catch(() => {}); };
 
     let gen = 0;            // 読み込み番号。古い読み込みの通知を捨てる
     let opened = false;     // 何か開いているか
@@ -24,7 +24,7 @@
     let time = 0, duration = NaN, buffered = 0;
     let volume = 1, muted = false, rate = 1, loop = false;
     let width = 0, height = 0;
-    let seekTarget = null;  // シーク要求中の目標位置（完了まで mpv の位置通知より優先する）
+    let seekTarget = null;  // シーク要求中の目標位置（完了までホストの位置通知より優先する）
     let seekTimer = null, seekQueued = null, seekSentAt = 0;
     const SEEK_INTERVAL_MS = 40; // スクラブ中のシーク要求の間隔
 
@@ -33,7 +33,7 @@
       if (seekQueued === null) return;
       const t = seekQueued; seekQueued = null;
       seekSentAt = performance.now();
-      invoke('mpv_seek', { time: t }).catch(() => {});
+      invoke('player_seek', { time: t }).catch(() => {});
     }
     function requestSeek(t) {
       seekQueued = t;
@@ -113,13 +113,13 @@
         seekTarget = null; seekQueued = null;
         const wasPaused = paused;
         paused = !vid.autoplay;
-        invoke('mpv_load', { path, gen, paused }).catch(() => {});
+        invoke('player_load', { path, gen, paused }).catch(() => {});
         if (paused !== wasPaused) fire(paused ? 'pause' : 'play');
         fire('durationchange');
         fire('timeupdate');
       },
 
-      /** A-B リピートの区間（秒）。null で解除。区間の端での折り返しは mpv が行う。 */
+      /** A-B リピートの区間（秒）。null で解除。区間の端での折り返しはホストが行う。 */
       setAbLoop(a, b) { send({ ab_a: a, ab_b: b }); },
       /** 右側を覆う詳細ペインの幅の割合（0〜1）。映像を残りの領域に収める。 */
       setRightMargin(ratio) { send({ margin_right: ratio }); },
@@ -192,11 +192,11 @@
 
     const ev = window.__TAURI__ && window.__TAURI__.event;
     if (ev) {
-      ev.listen('mpv_state', (m) => onState(m && m.payload));
-      ev.listen('mpv_event', (m) => onEvent(m && m.payload));
+      ev.listen('player_state', (m) => onState(m && m.payload));
+      ev.listen('player_event', (m) => onEvent(m && m.payload));
     }
     return vid;
   }
 
-  window.MpvVideo = { create };
+  window.PlayerVideo = { create };
 })();

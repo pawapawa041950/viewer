@@ -6,6 +6,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <!-- 動画の再生エンジン（Video/Native）が FFmpeg の構造体をポインターで扱う -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Viewer</RootNamespace>
     <AssemblyName>Viewer</AssemblyName>
     <!-- ポータブル設計: 設定は exe 隣に置く（仕様 §9） -->
@@ -28,11 +30,15 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="FFmpeg.AutoGen" Version="8.1.0" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2792.45" />
     <PackageReference Include="PeterO.Cbor" Version="4.5.5" />
     <PackageReference Include="SharpCompress" Version="0.49.1" />
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
     <PackageReference Include="Tomlyn" Version="0.17.0" />
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.XAudio2" Version="3.8.3" />
   </ItemGroup>
 
   <!-- フロントエンド資産（既存 public/ から流用）を出力にコピーし、
@@ -47,13 +53,35 @@
     <Resource Include="Resources\icon\app.ico" />
   </ItemGroup>
 
-  <!-- libmpv（動画再生）。LGPL 版を vendor/mpv に置く（README 参照。リポジトリには含めない）。
-       exe の隣へコピーし、単一 exe には含めない（利用者が DLL を差し替えられるようにするため）。 -->
-  <ItemGroup Condition="Exists('..\vendor\mpv\libmpv-2.dll')">
-    <None Include="..\vendor\mpv\libmpv-2.dll" Link="libmpv-2.dll"
-          CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
-    <None Include="..\vendor\mpv\LICENSE.LGPL" Link="libmpv-LICENSE.LGPL.txt"
+  <!-- FFmpeg（動画の読み込み・デコード）。LGPL 版の共有ライブラリを vendor/ffmpeg に置く
+       （README 参照。リポジトリには含めない）。DLL とライセンス文は exe の隣へ出し、単一 exe には含めない
+       （利用者が DLL を差し替えられるようにするため）。 -->
+  <ItemGroup Condition="Exists('..\vendor\ffmpeg\bin\avcodec-62.dll')">
+    <None Include="..\vendor\ffmpeg\bin\av*.dll;..\vendor\ffmpeg\bin\sw*.dll" Link="%(Filename)%(Extension)"
           CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="..\licenses\ffmpeg-LICENSE.LGPL.txt" Link="ffmpeg-LICENSE.LGPL.txt"
+          CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+
+  <!-- 配布物の作成: 単一 exe の発行（README のコマンド）のあと、配布するファイルだけを
+       dist/package/Viewer/ に集め、dist/Viewer.zip にまとめる（zip の中身は Viewer フォルダー）。
+       publish フォルダーにある settings.toml などのユーザーデータは入れない。 -->
+  <Target Name="PackageDistribution" AfterTargets="Publish" Condition="'$(PublishSingleFile)' == 'true'">
+    <PropertyGroup>
+      <DistDir>$(MSBuildProjectDirectory)\..\dist\</DistDir>
+      <DistAppDir>$(DistDir)package\Viewer\</DistAppDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <DistFile Include="$(PublishDir)Viewer.exe;$(PublishDir)av*.dll;$(PublishDir)sw*.dll;$(PublishDir)ffmpeg-LICENSE.LGPL.txt" />
+    </ItemGroup>
+    <Error Condition="!Exists('$(PublishDir)avcodec-62.dll')"
+           Text="FFmpeg の DLL がありません。vendor/ffmpeg/bin/ に置いてから発行してください（README「ビルド」節）。" />
+    <RemoveDir Directories="$(DistDir)package" />
+    <Copy SourceFiles="@(DistFile)" DestinationFolder="$(DistAppDir)" />
+    <ZipDirectory SourceDirectory="$(DistDir)package" DestinationFile="$(DistDir)Viewer.zip" Overwrite="true" />
+    <Message Importance="high" Text="配布物: $(DistDir)Viewer.zip" />
+  </Target>
 
 </Project>

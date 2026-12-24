@@ -9,7 +9,7 @@
 <body>
   <!-- 画像ウィンドウ踏襲：中央にコンテンツ、右側に開閉可能な詳細ペイン（resizer で幅変更） -->
   <div id="stage" class="stage">
-    <!-- 映像はホストの mpv がこのページの下に描く。ここは映像の位置でクリックを受ける透明な面。 -->
+    <!-- 映像はホストのプレーヤーがこのページの下に描く。ここは映像の位置でクリックを受ける透明な面。 -->
     <div id="vid" class="video-surface"></div>
     <div id="errBox" class="err hidden">
       <div id="errMsg">このファイルは再生できません</div>
@@ -82,7 +82,7 @@
   <script src="shortcuts-catalog.js"></script>
   <script src="shortcut-dispatch.js"></script>
   <script src="details-render.js"></script>
-  <script src="mpv-video.js"></script>
+  <script src="player-video.js"></script>
   <script src="video-glue.js"></script>
 </body>
 </html>

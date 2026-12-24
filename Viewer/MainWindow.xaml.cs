@@ -241,6 +241,22 @@ public partial class MainWindow : Window
 
         var win = new SettingsWindow { Owner = _mainShown ? this : null };
         _settingsWindow = win;
+        // 前回の大きさで開き、閉じるときに覚える（最大化していたら元の大きさを覚える）。
+        if (_settings.SettingsWindowWidth >= 300 && _settings.SettingsWindowHeight >= 200)
+        {
+            win.Width = _settings.SettingsWindowWidth;
+            win.Height = _settings.SettingsWindowHeight;
+        }
+        win.Closing += (_, _) =>
+        {
+            var rb = win.RestoreBounds;
+            var (w, h) = win.WindowState == WindowState.Normal ? (win.Width, win.Height)
+                : !rb.IsEmpty ? (rb.Width, rb.Height) : (double.NaN, double.NaN);
+            if (double.IsNaN(w) || double.IsNaN(h)) return;
+            _settings.SettingsWindowWidth = w;
+            _settings.SettingsWindowHeight = h;
+            SettingsService.Save(_settings);
+        };
         win.Closed += (_, _) => { if (ReferenceEquals(_settingsWindow, win)) _settingsWindow = null; ExitIfNoWindowLeft(); };
         win.Show();
 
@@ -322,20 +338,12 @@ public partial class MainWindow : Window
         video_screenshot_webp_lossless = _settings.VideoScreenshotWebpLossless,
         video_screenshot_folder = _settings.VideoScreenshotFolder,
         video_window_always_on_top = _settings.VideoWindowAlwaysOnTop,
-        // 動画の再生品質（プリセットは各項目から求める。どれにも一致しなければ "custom"）
-        video_quality_preset = _settings.GetVideoQuality().PresetName(),
-        video_hwdec = _settings.VideoHardwareDecode,
-        video_scale = _settings.VideoScale,
-        video_cscale = _settings.VideoChromaScale,
-        video_dscale = _settings.VideoDownscale,
-        video_correct_downscaling = _settings.VideoCorrectDownscaling,
-        video_sigmoid_upscaling = _settings.VideoSigmoidUpscaling,
-        video_deband = _settings.VideoDeband,
-        video_dither = _settings.VideoDither,
+        // 動画の再生設定
         video_deinterlace = _settings.VideoDeinterlace,
-        video_deinterlace_field_rate = _settings.VideoDeinterlaceFieldRate,
-        video_interpolation = _settings.VideoInterpolation,
+        video_processing = _settings.VideoProcessing,
         video_pitch_correction = _settings.VideoPitchCorrection,
+        video_deinterlace_adaptive = _settings.VideoDeinterlaceAdaptive,
+        video_sharp_scaling = _settings.VideoSharpScaling,
     };
 
     // 動画ウィンドウへ渡す設定（video_ready の初期値 / 変更時の video_settings_changed）。
@@ -543,46 +551,31 @@ public partial class MainWindow : Window
                 if (_videoWindow != null)
                     _videoWindow.Owner = MediaOwner(_settings.VideoWindowAlwaysOnTop);
                 break;
-            case "video_quality_preset":
-            case "video_hwdec":
-            case "video_scale":
-            case "video_cscale":
-            case "video_dscale":
-            case "video_correct_downscaling":
-            case "video_sigmoid_upscaling":
-            case "video_deband":
-            case "video_dither":
             case "video_deinterlace":
-            case "video_deinterlace_field_rate":
-            case "video_interpolation":
-            case "video_pitch_correction":
+            case "video_processing":
             {
-                var q = _settings.GetVideoQuality();
-                var qKey = Str(args, "key");
-                var qStr = args.TryGetProperty("value", out var qv) && qv.ValueKind == JsonValueKind.String ? qv.GetString() ?? "" : "";
-                var qOn = Bool(args, "value");
-                string Choice(string[] choices, string current) => Array.IndexOf(choices, qStr) >= 0 ? qStr : current;
-                q = qKey switch
-                {
-                    // プリセットは画質の項目だけを置き換える（音程の保持は画質と別の項目）。
-                    "video_quality_preset" => Video.VideoQuality.FromPreset(qStr) is { } preset
-                        ? preset with { PitchCorrection = q.PitchCorrection } : q,
-                    "video_hwdec" => q with { HardwareDecode = qOn },
-                    "video_scale" => q with { Scale = Choice(Video.VideoQuality.ScaleChoices, q.Scale) },
-                    "video_cscale" => q with { ChromaScale = Choice(Video.VideoQuality.ScaleChoices, q.ChromaScale) },
-                    "video_dscale" => q with { Downscale = Choice(Video.VideoQuality.DownscaleChoices, q.Downscale) },
-                    "video_correct_downscaling" => q with { CorrectDownscaling = qOn },
-                    "video_sigmoid_upscaling" => q with { SigmoidUpscaling = qOn },
-                    "video_deband" => q with { Deband = qOn },
-                    "video_dither" => q with { Dither = qOn },
-                    "video_deinterlace" => q with { Deinterlace = Choice(Video.VideoQuality.DeinterlaceChoices, q.Deinterlace) },
-                    "video_deinterlace_field_rate" => q with { DeinterlaceFieldRate = qOn },
-                    "video_interpolation" => q with { Interpolation = qOn },
-                    _ => q with { PitchCorrection = qOn },
-                };
-                _settings.SetVideoQuality(q);
+                var v = Str(args, "value");
+                if (Str(args, "key") == "video_deinterlace")
+                    _settings.VideoDeinterlace = v is "off" or "frame" ? v : "field";
+                else
+                    _settings.VideoProcessing = v is "gpu" or "cpu" ? v : "driver";
                 SettingsService.Save(_settings);
-                _videoPlayer?.ApplyQuality(q); // 再生中の動画にもすぐ反映
+                _videoPlayer?.ApplyOptions(_settings.GetVideoPlaybackOptions()); // 再生中の動画にも反映
+                break;
+            }
+            case "video_pitch_correction":
+            case "video_deinterlace_adaptive":
+            case "video_sharp_scaling":
+            {
+                var on = Bool(args, "value");
+                switch (Str(args, "key"))
+                {
+                    case "video_deinterlace_adaptive": _settings.VideoDeinterlaceAdaptive = on; break;
+                    case "video_sharp_scaling": _settings.VideoSharpScaling = on; break;
+                    default: _settings.VideoPitchCorrection = on; break;
+                }
+                SettingsService.Save(_settings);
+                _videoPlayer?.ApplyOptions(_settings.GetVideoPlaybackOptions()); // 再生中の動画にも反映
                 break;
             }
             case "image_window_per_tab":
@@ -686,7 +679,7 @@ public partial class MainWindow : Window
 
         // 設定類は実 exe フォルダーに置く（単一 exe でも消えないように・仕様 §9）。
         var userData = Backend.AppPaths.Combine("WebView2Data");
-        // 動画は mpv で再生する（ページ内に <video> は無い）。動画ウィンドウは mpv の映像の上に
+        // 動画は自前のプレーヤーで再生する（ページ内に <video> は無い）。動画ウィンドウは映像の上に
         // 背景を透過にした WebView2 を重ねるので、DirectComposition は有効のままにすること
         // （--disable-direct-composition を付けると透過にならず、操作画面が映像の下に隠れる）。
         _env = await CoreWebView2Environment.CreateAsync(null, userData);
@@ -1980,7 +1973,7 @@ public partial class MainWindow : Window
             _videoWindow = null;
             _videoBridge = null;
             _videoPlayer = null;
-            // mpv は動画用の子ウィンドウへ描いているので、ウィンドウが消える前に止める。
+            // プレーヤーは動画用の子ウィンドウへ描いているので、ウィンドウが消える前に止める。
             player.Dispose();
             // WPF の WebView2 はウィンドウを閉じても自動破棄されず、ブラウザ側インスタンス
             // （＝動画・音声の再生）が残り続ける。明示的に Dispose して即時停止・解放する。
@@ -1989,8 +1982,10 @@ public partial class MainWindow : Window
         };
         win.Show();
 
-        // 動画用の子ウィンドウは Show で作られる。mpv をそこへ描画させる。
-        player.Start(win.VideoHost.VideoHandle, _settings.GetVideoQuality(), _settings.VideoVolume, _settings.VideoMuted);
+        // 動画用の子ウィンドウは Show で作られる。プレーヤーをそこへ描画させる。
+        player.Start(win.VideoHost.VideoHandle, _settings.GetVideoPlaybackOptions(), _settings.VideoVolume, _settings.VideoMuted);
+        win.VideoHost.Resized += player.NotifyResize;
+        win.PreviewHost.Resized += player.NotifyPreviewResize;
 
         _videoBridge = await SetupWebViewAsync(win.View, "video.html", b =>
         {

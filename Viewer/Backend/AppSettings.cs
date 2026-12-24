@@ -20,6 +20,10 @@ public sealed class AppSettings
     public double DetailsPaneWidth { get; set; } = 320;
 
     // 画像ウィンドウの配置（仕様 §4）
+    // 設定ウィンドウの大きさ（位置は覚えず、毎回メインウィンドウの中央に開く）
+    public double SettingsWindowWidth { get; set; } = 780;
+    public double SettingsWindowHeight { get; set; } = 560;
+
     public double ImageWindowWidth { get; set; } = 900;
     public double ImageWindowHeight { get; set; } = 700;
     public double? ImageWindowLeft { get; set; }
@@ -87,51 +91,17 @@ public sealed class AppSettings
     public double VideoVolume { get; set; } = 1.0;           // 音量（自動記憶）
     public bool VideoMuted { get; set; }                     // ミュート状態（自動記憶）
 
-    // 動画の再生品質（mpv の設定。既定はプリセット「中」。項目の意味は Video/VideoQuality.cs）
-    public bool VideoHardwareDecode { get; set; } = true;
-    public string VideoScale { get; set; } = "lanczos";
-    public string VideoChromaScale { get; set; } = "lanczos";
-    public string VideoDownscale { get; set; } = "hermite";
-    public bool VideoCorrectDownscaling { get; set; } = true;
-    public bool VideoSigmoidUpscaling { get; set; } = true;
-    public bool VideoDeband { get; set; }
-    public bool VideoDither { get; set; } = true;
-    public string VideoDeinterlace { get; set; } = "auto";
-    public bool VideoDeinterlaceFieldRate { get; set; } = true;
-    public bool VideoInterpolation { get; set; }
+    // 動画の再生設定（項目の意味は Video/VideoPlayer.cs の VideoPlaybackOptions）
+    public string VideoDeinterlace { get; set; } = "field";      // インターレース解除: off / frame（30 枚）/ field（2 倍 = 60 枚）
+    public string VideoProcessing { get; set; } = "driver";      // デコードと映像処理: driver / gpu / cpu
     public bool VideoPitchCorrection { get; set; } = true;
+    public bool VideoDeinterlaceAdaptive { get; set; } = false;   // 動きのない部分を高精細に（GPU 負荷が増える）
+    public bool VideoSharpScaling { get; set; } = false;          // 拡大縮小をバイキュービックに（GPU 負荷が増える）
 
-    public Viewer.Video.VideoQuality GetVideoQuality() => new()
-    {
-        HardwareDecode = VideoHardwareDecode,
-        Scale = VideoScale,
-        ChromaScale = VideoChromaScale,
-        Downscale = VideoDownscale,
-        CorrectDownscaling = VideoCorrectDownscaling,
-        SigmoidUpscaling = VideoSigmoidUpscaling,
-        Deband = VideoDeband,
-        Dither = VideoDither,
-        Deinterlace = VideoDeinterlace,
-        DeinterlaceFieldRate = VideoDeinterlaceFieldRate,
-        Interpolation = VideoInterpolation,
-        PitchCorrection = VideoPitchCorrection,
-    };
-
-    public void SetVideoQuality(Viewer.Video.VideoQuality q)
-    {
-        VideoHardwareDecode = q.HardwareDecode;
-        VideoScale = q.Scale;
-        VideoChromaScale = q.ChromaScale;
-        VideoDownscale = q.Downscale;
-        VideoCorrectDownscaling = q.CorrectDownscaling;
-        VideoSigmoidUpscaling = q.SigmoidUpscaling;
-        VideoDeband = q.Deband;
-        VideoDither = q.Dither;
-        VideoDeinterlace = q.Deinterlace;
-        VideoDeinterlaceFieldRate = q.DeinterlaceFieldRate;
-        VideoInterpolation = q.Interpolation;
-        VideoPitchCorrection = q.PitchCorrection;
-    }
+    public Viewer.Video.VideoPlaybackOptions GetVideoPlaybackOptions()
+        => new(Viewer.Video.VideoPlaybackOptions.ParseDeinterlace(VideoDeinterlace),
+               Viewer.Video.VideoPlaybackOptions.ParseProcessing(VideoProcessing),
+               VideoPitchCorrection, VideoDeinterlaceAdaptive, VideoSharpScaling);
 
     // ファイル一覧：サムネイル表示（重い場合に OFF にできる）
     public bool FolderThumbnails { get; set; } = true;      // フォルダのサムネイル（直下1枚目）

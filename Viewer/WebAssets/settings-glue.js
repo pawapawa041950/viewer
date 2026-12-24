@@ -46,25 +46,26 @@
   const shotWebpRow = document.getElementById('video_screenshot_webp_quality_row');
   const shotWebpLossless = document.getElementById('video_screenshot_webp_lossless');
   const shotFolder = document.getElementById('video_screenshot_folder');
-  const videoPresetRadios = Array.from(document.querySelectorAll('input[name="video_quality_preset"]'));
-  // 再生品質の個別項目（要素 id = 設定キー）と、キーが無いときの既定値（「標準」相当）。
-  const videoQualityDefaults = {
-    video_hwdec: true,
-    video_scale: 'lanczos',
-    video_cscale: 'lanczos',
-    video_dscale: 'hermite',
-    video_correct_downscaling: true,
-    video_sigmoid_upscaling: true,
-    video_deband: false,
-    video_dither: true,
-    video_deinterlace: 'auto',
-    video_deinterlace_field_rate: true,
-    video_interpolation: false,
+  // 動画の再生設定（要素 id = 設定キー）と、キーが無いときの既定値。
+  const videoPlaybackDefaults = {
     video_pitch_correction: true,
+    video_deinterlace_adaptive: false,
+    video_sharp_scaling: false,
   };
-  const videoQualityItems = Object.keys(videoQualityDefaults)
-    .map((key) => ({ key, el: document.getElementById(key), def: videoQualityDefaults[key] }));
-  let videoQualitySeq = 0; // 再生品質を変更するたびに増やす。古い応答の破棄に使う。
+  const videoDeinterlace = document.getElementById('video_deinterlace');
+  const videoProcessing = document.getElementById('video_processing');
+  // Viewer が映像処理をするときだけ意味のある項目は、それ以外のとき選べなくする。
+  function syncVideoPlaybackEnabled() {
+    const own = videoProcessing.value !== 'driver';
+    const set = (id, on) => {
+      document.getElementById(id).disabled = !on;
+      document.getElementById(id + '_row').style.opacity = on ? '1' : '0.5';
+    };
+    set('video_deinterlace_adaptive', own && videoDeinterlace.value !== 'off');
+    set('video_sharp_scaling', own);
+  }
+  const videoPlaybackItems = Object.keys(videoPlaybackDefaults)
+    .map((key) => ({ key, el: document.getElementById(key), def: videoPlaybackDefaults[key] }));
 
   // 「決まったフォルダ」選択時だけパス入力／参照ボタンを有効化。
   function syncStartupEnabled() {
@@ -80,15 +81,14 @@
     document.querySelector('[data-page="imagewin"] .row.indent').style.opacity = fixed ? '1' : '0.5';
   }
 
-  // 再生品質ブロックの表示を設定値に合わせる（初期表示と変更後の再読込で共用）。
-  function applyVideoQuality(s) {
-    const preset = s.video_quality_preset || 'medium';
-    videoPresetRadios.forEach((r) => { r.checked = r.value === preset; });
-    videoQualityItems.forEach(({ key, el, def }) => {
-      const v = (typeof s[key] === typeof def) ? s[key] : def;
-      if (typeof def === 'boolean') el.checked = v;
-      else el.value = v;
+  // 再生設定の表示を設定値に合わせる。
+  function applyVideoPlayback(s) {
+    videoPlaybackItems.forEach(({ key, el, def }) => {
+      el.checked = (typeof s[key] === 'boolean') ? s[key] : def;
     });
+    videoDeinterlace.value = ['off', 'frame', 'field'].includes(s.video_deinterlace) ? s.video_deinterlace : 'field';
+    videoProcessing.value = ['driver', 'gpu', 'cpu'].includes(s.video_processing) ? s.video_processing : 'driver';
+    syncVideoPlaybackEnabled();
   }
 
   invoke('get_settings').then((s) => {
@@ -129,7 +129,7 @@
     shotWebpLossless.checked = !!s.video_screenshot_webp_lossless;
     shotFolder.value = s.video_screenshot_folder || '';
     syncShotRows();
-    if (videoQualitySeq === 0) applyVideoQuality(s); // 読み込み中に変更されていたら変更後の再読込に任せる
+    applyVideoPlayback(s);
   }).catch(() => {});
 
   function bindCheckbox(el, key) {
@@ -213,22 +213,13 @@
   });
   document.getElementById('video_screenshot_clear').addEventListener('click', () => setShotFolder(''));
 
-  // 再生品質。保存後に読み直し、プリセット → 個別項目、個別項目 → プリセットの連動を表示に反映する。
-  // 続けて変更されたときは最後の変更の再読込だけを反映する。保存に失敗したときも実際の値に戻す。
-  function setVideoQuality(key, value) {
-    const seq = ++videoQualitySeq;
-    invoke('set_setting', { key, value })
-      .catch(() => {})
-      .then(() => (seq === videoQualitySeq ? invoke('get_settings') : null))
-      .then((s) => { if (s && seq === videoQualitySeq) applyVideoQuality(s); })
-      .catch(() => {});
-  }
-  // 「カスタム」は表示専用（disabled）なので、ここでは送られない。
-  videoPresetRadios.forEach((r) => r.addEventListener('change', () => {
-    if (r.checked && r.value !== 'custom') setVideoQuality('video_quality_preset', r.value);
+  // 再生設定。
+  [videoDeinterlace, videoProcessing].forEach((el) => el.addEventListener('change', () => {
+    syncVideoPlaybackEnabled();
+    invoke('set_setting', { key: el.id, value: el.value }).catch(() => {});
   }));
-  videoQualityItems.forEach(({ key, el, def }) => el.addEventListener('change', () => {
-    setVideoQuality(key, typeof def === 'boolean' ? el.checked : el.value);
+  videoPlaybackItems.forEach(({ key, el }) => el.addEventListener('change', () => {
+    invoke('set_setting', { key, value: el.checked }).catch(() => {});
   }));
 
   // 事前読み枚数。

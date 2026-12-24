@@ -1,17 +1,64 @@
-using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Windows.Threading;
 using Viewer.Ipc;
+using Viewer.Video.Native;
 
 namespace Viewer.Video;
 
+/// <summary>インターレース解除（設定値 off / frame / field）。</summary>
+public enum VideoDeinterlace
+{
+    /// <summary>しない。</summary>
+    Off,
+    /// <summary>する（1 秒 30 枚）。</summary>
+    Frame,
+    /// <summary>する（2 倍 = フィールドごとに 1 枚、1 秒 60 枚。滑らかだが画面へ出す回数が倍になる）。</summary>
+    Field,
+}
+
+/// <summary>デコードと映像処理（インターレース解除・色変換・拡大縮小）を誰が行うか（設定値 driver / gpu / cpu）。</summary>
+public enum VideoProcessing
+{
+    /// <summary>GPU でデコードし、映像処理も GPU ドライバーの動画処理に任せる（他の動画プレーヤーと同じ方式）。</summary>
+    Driver,
+    /// <summary>GPU でデコードし、映像処理は Viewer のシェーダーで行う。</summary>
+    Gpu,
+    /// <summary>CPU でデコードし、映像処理は Viewer のシェーダーで行う。</summary>
+    Cpu,
+}
+
+/// <summary>動画の再生設定（設定画面「動画」）。</summary>
+/// <param name="PitchCorrection">再生速度を変えても音程を保つ。</param>
+/// <param name="AdaptiveDeinterlace">
+/// インターレース映像で、前後のフレームから動いていない部分は 2 つのフィールドをそのまま使い、
+/// 静止部分の細かさを保つ（Viewer のシェーダーで処理するときだけ使う）。
+/// </param>
+/// <param name="SharpScaling">拡大縮小をバイキュービックにする（Viewer のシェーダーで処理するときだけ使う）。</param>
+public sealed record VideoPlaybackOptions(VideoDeinterlace Deinterlace, VideoProcessing Processing, bool PitchCorrection,
+    bool AdaptiveDeinterlace, bool SharpScaling)
+{
+    public static VideoDeinterlace ParseDeinterlace(string? v) => v switch
+    {
+        "off" => VideoDeinterlace.Off,
+        "frame" => VideoDeinterlace.Frame,
+        _ => VideoDeinterlace.Field,
+    };
+
+    public static VideoProcessing ParseProcessing(string? v) => v switch
+    {
+        "gpu" => VideoProcessing.Gpu,
+        "cpu" => VideoProcessing.Cpu,
+        _ => VideoProcessing.Driver,
+    };
+}
+
 /// <summary>
-/// 動画ウィンドウの再生エンジン。mpv を 1 つ持ち、操作画面（video.html）からの IPC を mpv の
-/// コマンド／プロパティへ変換し、mpv の状態変化を「mpv_state」「mpv_event」として操作画面へ返す。
+/// 動画ウィンドウの再生エンジンの窓口。自前のプレーヤー（<see cref="NativePlayer"/>）を持ち、
+/// 操作画面（video.html）からの IPC をプレーヤーの操作へ変換し、プレーヤーの状態変化を
+/// 「player_state」「player_event」として操作画面へ返す。
 ///
-/// 位置（time-pos）はフレームごとに変わるので、そのつど送らず <see cref="FlushIntervalMs"/> ごとに
-/// まとめて送る。
+/// 位置はフレームごとに変わるので、そのつど送らず <see cref="FlushIntervalMs"/> ごとにまとめて送る。
 /// </summary>
 public sealed class VideoPlayer : IDisposable
 {
@@ -21,23 +68,21 @@ public sealed class VideoPlayer : IDisposable
     private readonly DispatcherTimer _timer;
     private readonly object _lock = new();
     private Dictionary<string, object?> _pending = new();
-    private Mpv? _mpv;
+    private NativePlayer? _player;
     private IpcBridge? _bridge;
-    private int _gen;          // 操作画面が振る読み込み番号（古い読み込みのイベントを捨てるため）
-    private string _lastLog = "";
-    // 読み込み要求から mpv が新しいファイルを開き始めるまでの間。前のファイルの位置や終端到達の
-    // 通知が新しい読み込みのものとして届かないよう、その間の通知は捨てる。
-    private volatile bool _awaitStart;
+    // 操作画面が振る読み込み番号。プレーヤーの通知は「どの読み込みのものか」を見て、古いものを捨てる。
+    private volatile int _gen;
     private string? _path;     // 再生中のファイル（スクリーンショットのファイル名に使う）
+    private double _time;      // 最後に通知された位置
 
-    /// <summary>mpv を起動できなかった理由（DLL が無い等）。起動できていれば null。</summary>
+    /// <summary>プレーヤーを起動できなかった理由（DLL が無い等）。起動できていれば null。</summary>
     public string? StartError { get; private set; }
 
-    /// <summary>mpv の警告・エラーの受け口（診断用）。</summary>
+    /// <summary>警告・エラーの受け口（診断用）。</summary>
     public Action<string>? Log { get; set; }
 
-    // ---- シークバーのプレビュー（2 つ目の mpv。小さな子ウィンドウへ描く）----
-    private Mpv? _preview;
+    // ---- シークバーのプレビュー（2 つ目のプレーヤー。音声なしで、小さな子ウィンドウへ描く）----
+    private NativePlayer? _preview;
     private string? _previewPath;
     private readonly DispatcherTimer _previewIdle;
     private const int PreviewIdleSeconds = 15;
@@ -64,59 +109,23 @@ public sealed class VideoPlayer : IDisposable
         {
             _previewIdle.Stop();
             _previewPath = null;
-            _preview?.Command("stop");
+            _preview?.Stop();
         };
     }
 
-    private static string Num(double v) => v.ToString("0.######", CultureInfo.InvariantCulture);
-
-    /// <summary>mpv を起動して <paramref name="wid"/>（子ウィンドウ）へ描画させる。</summary>
-    public void Start(IntPtr wid, VideoQuality quality, double volume, bool muted)
+    /// <summary>プレーヤーを起動して <paramref name="hwnd"/>（子ウィンドウ）へ描画させる。</summary>
+    public void Start(IntPtr hwnd, VideoPlaybackOptions options, double volume, bool muted)
     {
-        var options = new List<KeyValuePair<string, string>>
-        {
-            new("wid", wid.ToInt64().ToString(CultureInfo.InvariantCulture)),
-            // 入力はすべて操作画面（WebView2）で受ける。mpv にはキーもマウスも取らせない。
-            new("input-default-bindings", "no"),
-            new("input-vo-keyboard", "no"),
-            new("input-cursor", "no"),
-            new("input-media-keys", "no"),
-            new("osc", "no"),
-            new("osd-level", "0"),
-            new("load-stats-overlay", "no"),
-            new("load-osd-console", "no"),
-            new("load-auto-profiles", "no"),
-            // %APPDATA%\mpv の設定・スクリプト・再開位置を読み書きしない。
-            new("config", "no"),
-            new("ytdl", "no"),
-            new("cache-on-disk", "no"),
-            // ファイルが無い間も終了せず待つ。終端では止まって最後のフレームを残す。
-            new("idle", "yes"),
-            new("keep-open", "yes"),
-            // 何も開いていない間（開く前・読み込み失敗後）も描画先を保ち、黒で塗る。
-            new("force-window", "yes"),
-            new("volume", Num(Math.Clamp(volume, 0, 1) * 100)),
-            new("mute", muted ? "yes" : "no"),
-        };
-        options.AddRange(quality.ToMpvOptions());
-        var extra = Environment.GetEnvironmentVariable("VIEWER_MPV_OPTIONS"); // 検証用: "name=value;name=value"
-        if (!string.IsNullOrEmpty(extra))
-        {
-            foreach (var kv in extra.Split(';', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var i = kv.IndexOf('=');
-                if (i > 0) options.Add(new(kv[..i].Trim(), kv[(i + 1)..].Trim()));
-            }
-        }
-
         try
         {
-            var mpv = new Mpv(options);
-            mpv.Event += OnMpvEvent;
-            foreach (var p in new[] { "time-pos", "duration", "speed", "volume", "demuxer-cache-time" }) mpv.ObserveDouble(p);
-            foreach (var p in new[] { "pause", "eof-reached", "mute", "seeking" }) mpv.ObserveFlag(p);
-            foreach (var p in new[] { "dwidth", "dheight" }) mpv.ObserveDouble(p);
-            _mpv = mpv;
+            NativeFfmpeg.EnsureLoaded();
+            var player = new NativePlayer(hwnd) { Log = line => Log?.Invoke(line) };
+            player.State += OnState;
+            player.Event += OnEvent;
+            player.SetVolume(Math.Clamp(volume, 0, 1));
+            player.SetMuted(muted);
+            _player = player;
+            ApplyOptions(options);
             _timer.Start();
         }
         catch (Exception e)
@@ -125,53 +134,87 @@ public sealed class VideoPlayer : IDisposable
         }
     }
 
-    /// <summary>映像の処理（画質設定）を動作中の mpv に反映する。</summary>
-    public void ApplyQuality(VideoQuality quality)
+    /// <summary>再生設定を動作中のプレーヤーに反映する（GPU デコードの切り替えは次に開くファイルから）。</summary>
+    public void ApplyOptions(VideoPlaybackOptions options)
     {
-        if (_mpv == null) return;
-        foreach (var (k, v) in quality.ToMpvOptions()) _mpv.Set(k, v);
+        if (_player == null) return;
+        _player.SetDeinterlace(options.Deinterlace switch
+        {
+            VideoDeinterlace.Off => DeinterlaceMode.None,
+            VideoDeinterlace.Frame => DeinterlaceMode.Blend30,
+            _ => DeinterlaceMode.Bob60,
+        });
+        _player.SetAdaptiveDeinterlace(options.AdaptiveDeinterlace);
+        _player.SetSharpScaling(options.SharpScaling);
+        _player.SetDriverProcessing(options.Processing == VideoProcessing.Driver);
+        _player.SetHardwareDecode(options.Processing != VideoProcessing.Cpu);
+        _player.SetPitchCorrection(options.PitchCorrection);
     }
+
+    /// <summary>描画先の子ウィンドウの大きさが変わった。</summary>
+    public void NotifyResize() => _player?.NotifyResize();
+    /// <summary>プレビュー用の子ウィンドウの大きさが変わった。</summary>
+    public void NotifyPreviewResize() => _preview?.NotifyResize();
 
     /// <summary>操作画面から呼ばれるコマンドを登録する。</summary>
     public void Register(IpcBridge b)
     {
         _bridge = b;
-        b.Register("mpv_load", args =>
+        b.Register("player_load", args =>
         {
             var path = args.TryGetProperty("path", out var p) ? p.GetString() ?? "" : "";
             _gen = args.TryGetProperty("gen", out var g) && g.TryGetInt32(out var gi) ? gi : _gen + 1;
-            if (_mpv == null) { Emit("error", StartError ?? "mpv を起動できません"); return (object?)null; }
+            lock (_lock) _pending.Clear();
+            if (_player == null) { Emit("error", StartError ?? "動画プレーヤーを起動できません"); return (object?)null; }
             if (!File.Exists(path)) { Emit("error", "ファイルが見つかりません"); return (object?)null; }
             var paused = args.TryGetProperty("paused", out var pz) && pz.ValueKind == JsonValueKind.True;
-            _awaitStart = true;
             _path = path;
-            lock (_lock) _pending.Clear();
-            _mpv.Set("pause", paused ? "yes" : "no");
-            _mpv.Command("loadfile", path, "replace");
+            _time = 0;
+            _player.Load(path, paused, 0, _gen);
             return (object?)null;
         });
-        b.Register("mpv_stop", _ => { _mpv?.Command("stop"); return (object?)null; });
-        b.Register("mpv_seek", args =>
+        b.Register("player_stop", _ => { _player?.Stop(); return (object?)null; });
+        b.Register("player_seek", args =>
         {
-            if (_mpv == null || !args.TryGetProperty("time", out var t) || !t.TryGetDouble(out var time)) return (object?)null;
-            // exact=false はキーフレーム単位（スクラブ中の追従を軽くする）。
+            if (_player == null || !args.TryGetProperty("time", out var t) || !t.TryGetDouble(out var time)) return (object?)null;
+            // exact=false はキーフレーム単位（速い）。
             var exact = !args.TryGetProperty("exact", out var e) || e.ValueKind != JsonValueKind.False;
-            _mpv.Command("seek", Num(Math.Max(0, time)), exact ? "absolute+exact" : "absolute+keyframes");
+            _player.Seek(Math.Max(0, time), exact);
             return (object?)null;
         });
         // 1 フレームだけ進める / 戻す（どちらも一時停止になる）。
-        b.Register("mpv_frame_step", args =>
+        b.Register("player_frame_step", args =>
         {
             var back = args.TryGetProperty("back", out var bk) && bk.ValueKind == JsonValueKind.True;
-            _mpv?.Command(back ? "frame-back-step" : "frame-step");
+            _player?.FrameStep(back);
             return (object?)null;
         });
-        b.Register("mpv_preview", args => { ShowPreview(args); return (object?)null; });
-        b.Register("mpv_preview_hide", _ => { HidePreview(); return (object?)null; });
-        b.Register("mpv_set", args =>
+        b.Register("player_preview", args => { ShowPreview(args); return (object?)null; });
+        b.Register("player_preview_hide", _ => { HidePreview(); return (object?)null; });
+        b.Register("player_set", args =>
         {
-            if (_mpv == null) return (object?)null;
-            foreach (var prop in args.EnumerateObject()) SetFromUi(prop.Name, prop.Value);
+            if (_player == null) return (object?)null;
+            double? abA = null, abB = null;
+            var ab = false;
+            foreach (var prop in args.EnumerateObject())
+            {
+                var v = prop.Value;
+                double D() => v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) ? d : 0;
+                switch (prop.Name)
+                {
+                    case "pause": _player.SetPaused(v.ValueKind == JsonValueKind.True); break;
+                    case "mute": _player.SetMuted(v.ValueKind == JsonValueKind.True); break;
+                    case "volume": _player.SetVolume(Math.Clamp(D(), 0, 1)); break;
+                    case "speed": _player.SetSpeed(D()); break;
+                    case "loop": _player.SetLoop(v.ValueKind == JsonValueKind.True); break;
+                    // A-B リピート。null で解除。
+                    case "ab_a": ab = true; abA = v.ValueKind == JsonValueKind.Number ? D() : null; break;
+                    case "ab_b": ab = true; abB = v.ValueKind == JsonValueKind.Number ? D() : null; break;
+                    // 詳細ペインが右側を覆う割合（0〜1）。映像を残りの領域に収める。
+                    case "margin_right": _player.SetMarginRight(Math.Clamp(D(), 0, 0.95)); break;
+                }
+            }
+            if (ab) _player.SetAbLoop(abA, abB);
             return (object?)null;
         });
     }
@@ -182,92 +225,38 @@ public sealed class VideoPlayer : IDisposable
     public async Task<string> ScreenshotAsync(string format, int jpegQuality, int webpQuality, bool webpLossless,
         int pngCompression, string? folder)
     {
-        var mpv = _mpv;
+        var player = _player;
         var src = _path;
-        if (mpv == null || string.IsNullOrEmpty(src)) throw new InvalidOperationException("動画を開いていません");
+        if (player == null || string.IsNullOrEmpty(src)) throw new InvalidOperationException("動画を開いていません");
 
         var dir = string.IsNullOrWhiteSpace(folder) ? Path.GetDirectoryName(src) ?? "" : folder!;
         Directory.CreateDirectory(dir);
 
+        var (bgra, width, height, pos) = await player.CaptureAsync();
+
         // ファイル名：動画名_時-分-秒.ミリ秒（同名があれば連番）
-        double.TryParse(mpv.Get("time-pos"), NumberStyles.Float, CultureInfo.InvariantCulture, out var pos);
         var t = TimeSpan.FromSeconds(Math.Max(0, pos));
         var stem = $"{Path.GetFileNameWithoutExtension(src)}_{(int)t.TotalHours:00}-{t.Minutes:00}-{t.Seconds:00}.{t.Milliseconds:000}";
         var ext = format is "jpg" or "webp" or "bmp" ? format : "png";
         var dest = Path.Combine(dir, $"{stem}.{ext}");
         for (var n = 2; File.Exists(dest); n++) dest = Path.Combine(dir, $"{stem}_{n}.{ext}");
 
-        // mpv は BMP を書けないので、BMP は PNG で受け取ってから変換する。
-        var bmp = ext == "bmp";
-        var shot = bmp ? Path.Combine(Path.GetTempPath(), $"viewer-shot-{Guid.NewGuid():N}.png") : dest;
-        mpv.Set("screenshot-jpeg-quality", Math.Clamp(jpegQuality, 1, 100).ToString(CultureInfo.InvariantCulture));
-        mpv.Set("screenshot-webp-quality", Math.Clamp(webpQuality, 1, 100).ToString(CultureInfo.InvariantCulture));
-        mpv.Set("screenshot-webp-lossless", webpLossless ? "yes" : "no");
-        mpv.Set("screenshot-png-compression", (bmp ? 1 : Math.Clamp(pngCompression, 0, 9)).ToString(CultureInfo.InvariantCulture));
-        // 8bit で保存する（16bit の PNG / WebP は大きく、開けないアプリもあるため）。
-        mpv.Set("screenshot-high-bit-depth", "no");
-
-        await Task.Run(() =>
-        {
-            // "video"：字幕や操作表示を含めず、動画の解像度のまま。
-            mpv.CommandSync("screenshot-to-file", shot, "video");
-            if (!bmp) return;
-            try
-            {
-                using (var input = File.OpenRead(shot))
-                {
-                    var frame = System.Windows.Media.Imaging.BitmapFrame.Create(input,
-                        System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
-                        System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
-                    var rgb = new System.Windows.Media.Imaging.FormatConvertedBitmap(frame,
-                        System.Windows.Media.PixelFormats.Bgr24, null, 0);
-                    var enc = new System.Windows.Media.Imaging.BmpBitmapEncoder();
-                    enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rgb));
-                    using var output = File.Create(dest);
-                    enc.Save(output);
-                }
-            }
-            finally { try { File.Delete(shot); } catch { /* 一時ファイルが残っても実害なし */ } }
-        });
+        await Task.Run(() => NativeImageEncoder.Save(bgra, width, height, dest, ext,
+            jpegQuality, webpQuality, webpLossless, pngCompression));
         if (!File.Exists(dest)) throw new IOException("保存できませんでした");
         return dest;
     }
 
-    /// <summary>プレビュー用の mpv。初めて使うときに起動する。起動できなければ null。</summary>
-    private Mpv? EnsurePreview()
+    /// <summary>プレビュー用のプレーヤー。初めて使うときに起動する。起動できなければ null。</summary>
+    private NativePlayer? EnsurePreview()
     {
         if (_preview != null) return _preview;
-        var wid = PreviewWindow?.Invoke() ?? IntPtr.Zero;
-        if (wid == IntPtr.Zero || _mpv == null) return null;
+        var hwnd = PreviewWindow?.Invoke() ?? IntPtr.Zero;
+        if (hwnd == IntPtr.Zero || _player == null) return null;
         try
         {
-            _preview = new Mpv(new KeyValuePair<string, string>[]
-            {
-                new("wid", wid.ToInt64().ToString(CultureInfo.InvariantCulture)),
-                new("input-default-bindings", "no"),
-                new("input-vo-keyboard", "no"),
-                new("input-cursor", "no"),
-                new("input-media-keys", "no"),
-                new("osc", "no"),
-                new("osd-level", "0"),
-                new("load-stats-overlay", "no"),
-                new("load-osd-console", "no"),
-                new("load-auto-profiles", "no"),
-                new("config", "no"),
-                new("ytdl", "no"),
-                new("idle", "yes"),
-                new("keep-open", "yes"),
-                // 静止画を出すだけなので、音声は開かず、常に一時停止、軽い描画にする。
-                new("pause", "yes"),
-                new("audio", "no"),
-                new("sub", "no"),
-                new("profile", "fast"),
-                new("hwdec", "auto-safe"),
-                new("hwdec-codecs", "all"),
-                new("deinterlace", "auto"),
-                new("demuxer-max-bytes", "8MiB"),
-                new("demuxer-max-back-bytes", "1MiB"),
-            });
+            // 静止画を出すだけなので、音声は開かず、常に一時停止にする。
+            _preview = new NativePlayer(hwnd, withAudio: false) { Log = line => Log?.Invoke("preview: " + line) };
         }
         catch (Exception e)
         {
@@ -282,8 +271,8 @@ public sealed class VideoPlayer : IDisposable
         var path = args.TryGetProperty("path", out var p) ? p.GetString() ?? "" : "";
         var time = Math.Max(0, D("time"));
         var (w, h) = (D("w"), D("h"));
-        var mpv = (w >= 1 && h >= 1 && File.Exists(path)) ? EnsurePreview() : null;
-        if (mpv == null) { HidePreview(); return; }
+        var preview = (w >= 1 && h >= 1 && File.Exists(path)) ? EnsurePreview() : null;
+        if (preview == null) { HidePreview(); return; }
         _previewIdle.Stop();
         LayoutPreview?.Invoke((D("x"), D("y"), w, h));
         // 長い動画はキーフレーム単位（速い）。短い動画は指定位置のフレームを正確に出す。
@@ -291,11 +280,11 @@ public sealed class VideoPlayer : IDisposable
         if (!string.Equals(_previewPath, path, StringComparison.OrdinalIgnoreCase))
         {
             _previewPath = path;
-            mpv.Command("loadfile", path, "replace", "-1", "start=" + Num(time));
+            preview.Load(path, paused: true, start: time);
         }
         else
         {
-            mpv.Command("seek", Num(time), exact ? "absolute+exact" : "absolute+keyframes");
+            preview.Seek(time, exact);
         }
     }
 
@@ -305,58 +294,30 @@ public sealed class VideoPlayer : IDisposable
         if (_preview != null && _previewPath != null) { _previewIdle.Stop(); _previewIdle.Start(); }
     }
 
-    private void SetFromUi(string name, JsonElement v)
+    private void Emit(string type, string? message = null)
+        => _bridge?.EmitEvent("player_event", new { type, gen = _gen, message });
+
+    // プレーヤーのスレッドから呼ばれる。
+    private void OnState(string name, object? value)
     {
-        var mpv = _mpv!;
-        static string Flag(JsonElement e) => e.ValueKind == JsonValueKind.True ? "yes" : "no";
-        double D() => v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) ? d : 0;
-        switch (name)
-        {
-            case "pause": mpv.Set("pause", Flag(v)); break;
-            case "mute": mpv.Set("mute", Flag(v)); break;
-            case "volume": mpv.Set("volume", Num(Math.Clamp(D(), 0, 1) * 100)); break;
-            case "speed": mpv.Set("speed", Num(Math.Clamp(D(), 0.01, 100))); break;
-            case "loop": mpv.Set("loop-file", v.ValueKind == JsonValueKind.True ? "inf" : "no"); break;
-            // A-B リピート。null で解除。
-            case "ab_a": mpv.Set("ab-loop-a", v.ValueKind == JsonValueKind.Number ? Num(D()) : "no"); break;
-            case "ab_b": mpv.Set("ab-loop-b", v.ValueKind == JsonValueKind.Number ? Num(D()) : "no"); break;
-            // 詳細ペインが右側を覆う割合（0〜1）。映像を残りの領域に収める。
-            case "margin_right": mpv.Set("video-margin-ratio-right", Num(Math.Clamp(D(), 0, 0.95))); break;
-        }
+        var player = _player;
+        if (player == null || player.Tag != _gen) return; // 前の読み込みの通知
+        if (name == "time" && value is double t) _time = t;
+        lock (_lock) _pending[name] = value;
     }
 
-    private void Emit(string type, string? message = null)
-        => _bridge?.EmitEvent("mpv_event", new { type, gen = _gen, message });
-
-    // mpv のイベントスレッドから呼ばれる。
-    private void OnMpvEvent(MpvEvent ev)
+    // プレーヤーのスレッドから呼ばれる。
+    private void OnEvent(string type, string? message)
     {
-        switch (ev)
+        var player = _player;
+        if (player == null) return;
+        var tag = player.Tag;
+        _dispatcher.BeginInvoke(() =>
         {
-            case MpvEvent.Property p:
-                if (_awaitStart && p.Name is not ("volume" or "mute" or "speed")) break;
-                lock (_lock) _pending[p.Name] = p.Value;
-                break;
-            case MpvEvent.StartFile:
-                _awaitStart = false;
-                break;
-            case MpvEvent.FileLoaded:
-                _dispatcher.BeginInvoke(() => { Flush(); Emit("loaded"); });
-                break;
-            case MpvEvent.PlaybackRestart:
-                _dispatcher.BeginInvoke(() => { Flush(); Emit("restart"); });
-                break;
-            case MpvEvent.EndFile e when e.Reason == 4:
-                _dispatcher.BeginInvoke(() => Emit("error", e.ErrorText));
-                break;
-            case MpvEvent.Log l:
-            {
-                var line = $"mpv {l.Level} [{l.Prefix}] {l.Text}";
-                if (line != _lastLog) Log?.Invoke(line);
-                _lastLog = line;
-                break;
-            }
-        }
+            if (tag != _gen) return; // 前の読み込みの通知
+            Flush();
+            Emit(type, type == "error" ? message : null);
+        });
     }
 
     // たまった状態変化を 1 通にまとめて操作画面へ送る（UI スレッド）。
@@ -369,25 +330,8 @@ public sealed class VideoPlayer : IDisposable
             batch = _pending;
             _pending = new();
         }
-        var state = new Dictionary<string, object?> { ["gen"] = _gen };
-        foreach (var (k, v) in batch)
-        {
-            switch (k)
-            {
-                case "time-pos": state["time"] = v; break;
-                case "duration": state["duration"] = v; break;
-                case "speed": state["speed"] = v; break;
-                case "volume": state["volume"] = v is double d ? d / 100 : null; break;
-                case "demuxer-cache-time": state["buffered"] = v; break;
-                case "pause": state["pause"] = v; break;
-                case "eof-reached": state["eof"] = v; break;
-                case "mute": state["mute"] = v; break;
-                case "seeking": state["seeking"] = v; break;
-                case "dwidth": state["width"] = v; break;
-                case "dheight": state["height"] = v; break;
-            }
-        }
-        _bridge?.EmitEvent("mpv_state", state);
+        batch["gen"] = _gen;
+        _bridge?.EmitEvent("player_state", batch);
     }
 
     public void Dispose()
@@ -397,11 +341,12 @@ public sealed class VideoPlayer : IDisposable
         var preview = _preview;
         _preview = null;
         preview?.Dispose();
-        var mpv = _mpv;
-        _mpv = null;
+        var player = _player;
+        _player = null;
         _bridge = null;
-        if (mpv == null) return;
-        mpv.Event -= OnMpvEvent;
-        mpv.Dispose();
+        if (player == null) return;
+        player.State -= OnState;
+        player.Event -= OnEvent;
+        player.Dispose();
     }
 }

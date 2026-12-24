@@ -4,7 +4,7 @@ namespace Viewer;
 
 /// <summary>
 /// 動画ウィンドウ（仕様 §4 の画像ウィンドウを踏襲した簡易版・単一インスタンス）。
-/// 映像は mpv が子ウィンドウ（VideoHost）へ描き、その上に背景を透過にした WebView2
+/// 映像はプレーヤーが子ウィンドウ（VideoHost）へ描き、その上に背景を透過にした WebView2
 /// （video.html の操作画面）を重ねる。操作画面の全画面ボタンに追随するため、ImageWindow と
 /// 同じフルスクリーン切替を持つ。
 /// </summary>

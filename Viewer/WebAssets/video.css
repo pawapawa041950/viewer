@@ -26,7 +26,7 @@ body { display: flex; flex-direction: row; }
   overflow: hidden;
 }
 
-/* 映像はホストの mpv がこのページの下（別の子ウィンドウ）に描く。ページの背景は透過にして、
+/* 映像はホストのプレーヤーがこのページの下（別の子ウィンドウ）に描く。ページの背景は透過にして、
    ここは映像の位置でクリックを受けるだけの透明な面。 */
 .stage .video-surface {
   width: 100%;

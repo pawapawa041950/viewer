@@ -12,7 +12,7 @@ Windows 用の画像生成AIにて作成された画像/動画ビューワー。
 
 - **生成 AI 画像のメタデータ表示** : NovelAI（ステルス / アルファ LSB）、ComfyUI（PNG / WebP / JPEG）、C2PA / Content Credentials、EXIF をポップアップ・詳細ペインで表示
 - **生成 AI 動画のメタデータ表示** : ComfyUI で作成された動画（MP4 / WebM / MKV）のプロンプト / モデル / LoRA / Text encoder / VAE 等
-- **動画再生** : 専用プレーヤーで再生（繰り返し再生 / 連続再生 / A-B リピート / 再生速度 / 詳細ペイン）。再生には [mpv](https://mpv.io/)（libmpv）を使い、テレビ放送の録画（MPEG-2 TS）を含む多くの形式を再生できます。再生品質は設定画面で「高画質 / 標準 / 軽量」から選べ、項目ごとの調整もできます
+- **動画再生** : 専用プレーヤーで再生（繰り返し再生 / 連続再生 / A-B リピート / 再生速度 / コマ送り / スクリーンショット / 詳細ペイン）。[FFmpeg](https://ffmpeg.org/) で読み込み、自前の描画で表示するので、テレビ放送の録画（MPEG-2 TS）を含む多くの形式を再生できます。録画中で伸びていく TS もそのまま再生できます。インターレース解除（しない / する / する（2 倍））と、デコードと映像処理の方式（GPU ドライバーに任せる / GPU でデコードして Viewer が処理 / CPU でデコードして Viewer が処理）を設定画面で選べます
 - **タグフィルター** : タグで一覧を絞り込み
   <div align="center">
   ("sitting"でフィルタリングした例)<br>
@@ -46,15 +46,18 @@ Windows 10 でも WebView2 ランタイムを入れれば理論上動作しま�
 
 ## ビルド
 
-単一 exe（ランタイム内包）として発行します。動画再生に使う `libmpv-2.dll` は exe に含めず、exe の隣に出力します。
+単一 exe（ランタイム内包）として発行します。動画再生に使う FFmpeg の DLL は exe に含めず、exe の隣に出力します。発行すると、配布用の zip まで自動で作られます。
 
-ビルドの前に libmpv を用意します（リポジトリには含めていません）。
+ビルドの前に FFmpeg を用意します（リポジトリには含めていません）。
 
-1. [mpv の公式リリース](https://github.com/mpv-player/mpv/releases) から **LGPL 版**の
-   `libmpv-v<バージョン>-x86_64-w64-mingw32-lgpl.zip` を入手します（動作確認は v0.42.0）。
-2. 中の `libmpv-2.dll` と `LICENSE.LGPL` を、リポジトリの `vendor/mpv/` に置きます。
+1. [FFmpeg-Builds のリリース](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases) から、FFmpeg 8.1 の
+   **LGPL 版・共有ライブラリ**（`ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip`）を入手します。
+   GPL 版（名前に `gpl` を含むもの）は使いません。
+2. 中の `bin` フォルダーの DLL（`av*.dll` / `sw*.dll`）をリポジトリの `vendor/ffmpeg/bin/` に置きます。
+   ライセンス文はリポジトリの `licenses/ffmpeg-LICENSE.LGPL.txt` を使います。
 
-`vendor/mpv/libmpv-2.dll` が無くてもビルドはできますが、動画は再生できません（その旨が表示されます）。
+`vendor/ffmpeg/bin/` に DLL が無くてもデバッグ用のビルドはできますが、動画は再生できません（その旨が表示されます）。
+発行（下のコマンド）は DLL が無いとエラーになります。
 
 ```pwsh
 dotnet publish Viewer/Viewer.csproj `
@@ -64,11 +67,14 @@ dotnet publish Viewer/Viewer.csproj `
     -p:EnableCompressionInSingleFile=true
 ```
 
-出力: `Viewer/bin/Release/net8.0-windows/win-x64/publish/` の次のファイル（配布するときはこの 3 つを同じフォルダーに置きます）
+出力:
 
-- `Viewer.exe`
-- `libmpv-2.dll`
-- `libmpv-LICENSE.LGPL.txt`
+- `dist/Viewer.zip` : 配布物。中身は `Viewer` フォルダー 1 つで、下の `dist/package/Viewer/` と同じです
+- `dist/package/Viewer/` : 配布するファイル一式
+  - `Viewer.exe`
+  - FFmpeg の DLL（`avcodec-62.dll` / `avdevice-62.dll` / `avfilter-11.dll` / `avformat-62.dll` / `avutil-60.dll` / `swresample-6.dll` / `swscale-9.dll`）
+  - `ffmpeg-LICENSE.LGPL.txt`
+- `Viewer/bin/Release/net8.0-windows/win-x64/publish/` : 発行先（同じファイルが出力されます。ここで起動すると設定ファイルなどもここに作られます）
 
 ## 実行 / データの保存場所
 
@@ -91,7 +97,7 @@ Viewer/
 ├── VideoWindow.xaml(.cs)       動画プレーヤーウィンドウ
 ├── SettingsWindow.*            設定ウィンドウ
 ├── ShortcutsWindow.*           ショートカット設定ウィンドウ
-├── Video/                      動画再生（libmpv の呼び出し / 再生品質の設定）
+├── Video/                      動画再生（Native/ が再生エンジン: FFmpeg で読み込み・デコードし、Direct3D 11 で描画）
 ├── Ipc/                        WebView2 ⇔ ホストの IPC ブリッジ（Tauri 互換シム）
 ├── Backend/                    列挙 / ファイル操作 / 書庫 / 画像変換 / メタデータ / 設定
 ├── Shell/                      Win32 シェル連携（ツリー / IFileOperation / コンテキストメニュー / アイコン）
@@ -104,7 +110,7 @@ Viewer/
 - **WPF + .NET 8**（`net8.0-windows`）をホストに、UI の大部分を **WebView2**（HTML / CSS / JS）で描画
 - WebView2 と C# ホスト間は postMessage 上に構築した **Tauri 互換 IPC シム**（`window.invoke` / イベント）で通信
 - ファイル操作・ツリー・コンテキストメニューは Win32 シェル API（`IShellItem` / `IFileOperation` / `IContextMenu`）を直接利用してエクスプローラーと同等の挙動を実現
-- 動画は [mpv](https://mpv.io/)（libmpv）が子ウィンドウへ描画し、その上に背景を透過にした WebView2 の操作画面を重ねる
+- 動画は自前の再生エンジンが子ウィンドウへ描画し、その上に背景を透過にした WebView2 の操作画面を重ねる。読み込みとデコードは [FFmpeg](https://ffmpeg.org/)（[FFmpeg.AutoGen](https://github.com/Ruslan-B/FFmpeg.AutoGen) 経由）、描画は Direct3D 11、音声出力は XAudio2（どちらも [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows) 経由）。インターレース解除・色変換・拡大縮小を 1 回の描画で済ませ、性能の低い GPU でも軽く動くようにしている
 - 設定は [Tomlyn](https://github.com/xoofx/Tomlyn)（TOML）、書庫は [SharpCompress](https://github.com/adamhathcock/sharpcompress)、画像メタデータ（C2PA）は [PeterO.Cbor](https://github.com/peteroupc/CBOR) を使用
 
 ## 注意 / 免責事項
@@ -116,7 +122,7 @@ Viewer/
 
 本プロジェクトは [MIT License](LICENSE) です。
 
-配布物に同梱している `libmpv-2.dll` は [mpv](https://mpv.io/) の公式ビルド（LGPL 版。FFmpeg などを含む）で、
-本プロジェクトとは別に LGPL（`libmpv-LICENSE.LGPL.txt`）で提供されます。ソースコードは
-[mpv](https://github.com/mpv-player/mpv) と [FFmpeg](https://ffmpeg.org/) から入手できます。
-`libmpv-2.dll` は同じ名前の別のビルドに差し替えて使えます。
+配布物に同梱している FFmpeg の DLL は [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) の LGPL 版ビルドで、
+本プロジェクトとは別に LGPL（`ffmpeg-LICENSE.LGPL.txt`）で提供されます。ソースコードは
+[FFmpeg](https://ffmpeg.org/) から入手できます。DLL は同じ名前の別のビルドに差し替えて使えます。
+FFmpeg を呼び出すための [FFmpeg.AutoGen](https://github.com/Ruslan-B/FFmpeg.AutoGen) も LGPL です。

@@ -136,6 +136,9 @@ internal sealed class NativeAudioOut : IDisposable
         }
     }
 
+    /// <summary>最後の <see cref="Reset"/> から預けた量（秒）。無音で埋めた分も含む。</summary>
+    public double SubmittedSeconds => (double)_submittedFrames / Rate;
+
     /// <summary>預けてあって、まだ鳴らしていない量（秒）。</summary>
     public double BufferedSeconds
     {

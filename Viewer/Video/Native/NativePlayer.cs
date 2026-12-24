@@ -32,6 +32,12 @@ public sealed unsafe class NativePlayer : IDisposable
 
     // 先読みしておく映像フレーム数（通常の目標 / 音声が足りないときの上限）。
     private const int VideoQueueTarget = 4, VideoQueueMax = 10;
+    /// <summary>
+    /// デコード前の映像パケットをためておける数。ファイルの中では映像が音声よりかなり先に並んでいることが
+    /// 多い（放送の TS で 0.2〜0.5 秒、mp4 では 1 秒前後）。音声を切らさず読み進めるには、その間の映像を
+    /// デコードせずに持っておく必要がある（デコード済みのフレームは GPU のメモリーを使うので増やせない）。
+    /// </summary>
+    private const int VideoPacketMax = 240;
     // 録画中（伸びていく）ファイル: 終端での再読み込みの間隔、伸びが止まったと見なすまでの時間、
     // シークできる範囲を終端から手前に控える量、追いついたと見なす差。
     private const double GrowPollSec = 0.2, GrowStableSec = 5, LiveEdgeMarginSec = 3, CaughtUpSec = 2.5;
@@ -97,6 +103,8 @@ public sealed unsafe class NativePlayer : IDisposable
 
     // 時計: 音声があるときは「基準位置 + 鳴らした秒数 × 速度」、無いときはストップウォッチ。
     private double _clockBase;
+    private readonly Queue<IntPtr> _vpkts = new();   // デコード待ちの映像パケット（AVPacket*）
+    private bool _readEnd;                           // ファイルの終わりまで読んだ（デコード待ちは残っているかもしれない）
     private readonly Stopwatch _sw = new();
     private bool _audioClock;
     private double _lastTimeReport = double.NaN;
@@ -422,6 +430,8 @@ public sealed unsafe class NativePlayer : IDisposable
     private void ClearQueues()
     {
         while (_vq.Count > 0) FreePicture(_vq.Dequeue());
+        while (_vpkts.Count > 0) { var p = (AVPacket*)_vpkts.Dequeue(); ffmpeg.av_packet_free(&p); }
+        _readEnd = false;
         _pcm.Clear();
         _pcmSeconds = 0;
         _audioNextPts = double.NaN;
@@ -584,8 +594,9 @@ public sealed unsafe class NativePlayer : IDisposable
     {
         if (_vi >= 0)
         {
-            if (_vq.Count < VideoQueueTarget) return true;
-            return _ai >= 0 && _pcmSeconds < 0.5 && _vq.Count < VideoQueueMax;
+            if (_vq.Count < VideoQueueTarget && _vpkts.Count == 0) return true;
+            // 音声が足りない間は、映像をデコードせずにためながら先を読む。
+            return _ai >= 0 && _audio is { Available: true } && _pcmSeconds < 0.5 && _vpkts.Count < VideoPacketMax;
         }
         return _pcmSeconds < 1.0;
     }
@@ -598,6 +609,20 @@ public sealed unsafe class NativePlayer : IDisposable
         if (now < _nextEofRetry) return false;
         var budget = _preroll ? 96 : 24;
         var did = false;
+        // ためてある映像パケットを、フレームの置き場所が空いた分だけデコードする。
+        while (_vpkts.Count > 0 && _vq.Count < VideoQueueMax)
+        {
+            var p = (AVPacket*)_vpkts.Dequeue();
+            DecodeVideo(p);
+            ffmpeg.av_packet_free(&p);
+            did = true;
+            if (_retrySeek) { SeekNow(_seekTarget, true, _seekTry + 1); return true; }
+        }
+        if (_readEnd)
+        {
+            if (_vpkts.Count == 0) FinishRead();
+            return did;
+        }
         while (budget-- > 0 && NeedMore())
         {
             var r = ffmpeg.av_read_frame(_fmt, _pkt);
@@ -607,7 +632,16 @@ public sealed unsafe class NativePlayer : IDisposable
                 break;
             }
             did = true;
-            if (_pkt->stream_index == _vi) DecodeVideo(_pkt);
+            if (_pkt->stream_index == _vi)
+            {
+                if (_vpkts.Count == 0 && _vq.Count < VideoQueueMax) DecodeVideo(_pkt);
+                else
+                {
+                    var keep = ffmpeg.av_packet_alloc();
+                    ffmpeg.av_packet_move_ref(keep, _pkt);
+                    _vpkts.Enqueue((IntPtr)keep);
+                }
+            }
             else if (_pkt->stream_index == _ai) DecodeAudio(_pkt);
             ffmpeg.av_packet_unref(_pkt);
             if (_retrySeek) { SeekNow(_seekTarget, true, _seekTry + 1); return true; }
@@ -651,6 +685,14 @@ public sealed unsafe class NativePlayer : IDisposable
             _nextEofRetry = now + (long)(GrowPollSec * 1000);
             return;
         }
+        _readEnd = true;
+        if (_vpkts.Count == 0) FinishRead();
+    }
+
+    /// <summary>終わりまで読み、デコード待ちも無くなった。デコーダーに残っているフレームを出し切る。</summary>
+    private void FinishRead()
+    {
+        _readEnd = false;
         _demuxEof = true;
         // デコーダーの中に残っているフレームを出し切る。
         if (_vdec != null) DecodeVideo(null);
@@ -751,7 +793,25 @@ public sealed unsafe class NativePlayer : IDisposable
     {
         var haveVideo = _vi < 0 || _vq.Count > 0;
         var useAudio = _ai >= 0 && _audio is { Available: true };
-        var haveAudio = !useAudio || _pcmSeconds >= 0.15 || _vq.Count >= VideoQueueMax;
+        // 音声は「映像の開始位置より後ろ」の分が十分たまってから始める。足りないまま始めると、直後に音が途切れる。
+        // 開始位置より手前の音はここで捨てる（残しておくと「たまっている」と数えられ、続きを読まなくなる）。
+        if (_vi >= 0 && _vq.Count > 0)
+        {
+            var first = _vq.Peek().Pts;
+            while (_pcm.Count > 0)
+            {
+                var (data, pts) = _pcm.Peek();
+                var sec = (double)data.Length / NativeAudioOut.Channels / NativeAudioOut.Rate;
+                if (pts + sec * _speed > first) break;
+                _pcm.Dequeue();
+                _pcmSeconds -= sec;
+            }
+            if (_pcm.Count == 0) _pcmSeconds = 0;
+        }
+        var audioAhead = _pcm.Count == 0 ? 0
+            : _vi >= 0 && _vq.Count > 0 ? Math.Min(_pcmSeconds, (_audioNextPts - _vq.Peek().Pts) / _speed)
+            : _pcmSeconds;
+        var haveAudio = !useAudio || audioAhead >= 0.15 || _vpkts.Count >= VideoPacketMax;
         var atEnd = _demuxEof && _drained;
         if (!atEnd && !(haveVideo && haveAudio)) return false;
 
@@ -809,15 +869,33 @@ public sealed unsafe class NativePlayer : IDisposable
         if (_audio == null || !_audioClock) return;
         while (_pcm.Count > 0 && _audio.CanSubmit)
         {
-            var (data, _) = _pcm.Dequeue();
+            var (data, pts) = _pcm.Dequeue();
             _pcmSeconds -= (double)data.Length / NativeAudioOut.Channels / NativeAudioOut.Rate;
+            // この音が鳴る位置（時計）と、本来の位置のずれ。無音で埋めた分などで遅れていたら、その分の音を
+            // 捨てて追いつく。進んでいたら無音を挟む。こうしないと、ずれたまま最後まで再生してしまう。
+            var late = _clockBase + _audio.SubmittedSeconds * _speed - pts;
+            if (late > 0.01)
+            {
+                var skip = (int)(late / _speed * NativeAudioOut.Rate) * NativeAudioOut.Channels;
+                Log?.Invoke($"native audio: resync, dropped {Math.Min(skip, data.Length) / NativeAudioOut.Channels * 1000 / NativeAudioOut.Rate} ms at {pts:0.000}");
+                if (skip >= data.Length) continue;
+                data = data.AsSpan(skip).ToArray();
+            }
+            else if (late < -0.01 && late > -3)
+            {
+                Log?.Invoke($"native audio: resync, inserted {-late / _speed * 1000:0} ms at {pts:0.000}");
+                _audio.Submit(new float[(int)(-late / _speed * NativeAudioOut.Rate) * NativeAudioOut.Channels]);
+            }
             _audio.Submit(data);
         }
         if (_pcm.Count == 0) _pcmSeconds = 0;
         // 音が途切れても時計（＝映像）が止まらないよう、無音で埋める。音声が先に終わった場合も同じ。
         // 読み込みが追いつかず映像も無いとき（録画中の終端など）は埋めず、時計ごと待つ。
         if (!_paused && _pcm.Count == 0 && _audio.BufferedSeconds < 0.03 && (_demuxEof || _vq.Count > 0))
+        {
+            Log?.Invoke($"native audio: underrun, filled 40 ms of silence (video queue {_vq.Count}, packets {_vpkts.Count})");
             _audio.Submit(new float[NativeAudioOut.Rate / 25 * NativeAudioOut.Channels]);
+        }
     }
 
     // ------------------------------------------------------------------ 表示

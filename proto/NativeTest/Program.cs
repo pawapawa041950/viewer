@@ -32,14 +32,16 @@ internal static class Program
         if (args.Length == 0) { MessageBox.Show("NativeTest.exe <file> [--log path] [--script \"...\"] [--bob]"); return; }
         string? script = null;
         var bob = false;
+        var size = new Size(960, 540);
         for (var i = 1; i < args.Length; i++)
         {
             if (args[i] == "--log") _log = new StreamWriter(args[++i], false);
             else if (args[i] == "--script") script = args[++i];
             else if (args[i] == "--bob") bob = true;
+            else if (args[i] == "--size") { var wh = args[++i].Split('x'); size = new Size(int.Parse(wh[0]), int.Parse(wh[1])); }
         }
         ApplicationConfiguration.Initialize();
-        var form = new Form { Text = "NativeTest", ClientSize = new Size(960, 540), BackColor = Color.Black, KeyPreview = true };
+        var form = new Form { Text = "NativeTest", ClientSize = size, BackColor = Color.Black, KeyPreview = true };
         form.Show();
 
         double time = 0, duration = 0, speed = 1;
@@ -129,7 +131,7 @@ internal static class Program
                         case "step": player.FrameStep(false); break;
                         case "back": player.FrameStep(true); break;
                         case "shot": form.BeginInvoke(() => Shot(arg)); break;
-                        case "deint": player.SetDeinterlace(arg == "bob" ? DeinterlaceMode.Bob60 : DeinterlaceMode.Blend30); break;
+                        case "deint": player.SetDeinterlace(arg == "bob" ? DeinterlaceMode.Bob60 : arg == "off" ? DeinterlaceMode.None : DeinterlaceMode.Blend30); break;
                         case "driver": player.SetDriverProcessing(arg == "on"); break;
                         case "hwdec": player.SetHardwareDecode(arg == "on"); break;
                         case "adaptive": player.SetAdaptiveDeinterlace(arg == "on"); break;

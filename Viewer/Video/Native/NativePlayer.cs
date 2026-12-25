@@ -80,6 +80,7 @@ public sealed unsafe class NativePlayer : IDisposable
     private readonly Queue<Picture> _vq = new();
     private Picture? _cur;
     private Picture? _prev;      // 1 つ前に表示したフレーム（動きの検出用に残しておく）
+    private Picture? _prev2;     // 2 つ前に表示したフレーム（ドライバーの解除が参照する）
     private long _pictureSerial;
     private int _curField;
     private readonly Queue<(float[] Data, double Pts)> _pcm = new();
@@ -263,7 +264,7 @@ public sealed unsafe class NativePlayer : IDisposable
             throw new InvalidOperationException("Direct3D 11 を初期化できません");
         _hwdev = hw;
         var d = (AVD3D11VADeviceContext*)((AVHWDeviceContext*)hw->data)->hwctx;
-        _renderer = new NativeRenderer((IntPtr)d->device, (IntPtr)d->device_context, _hwnd) { Adaptive = _adaptive, Sharp = _sharp, DriverProcessing = _driver, DriverProcessingFailed = m => Log?.Invoke("native: driver video processing unavailable, using shader: " + m) };
+        _renderer = new NativeRenderer((IntPtr)d->device, (IntPtr)d->device_context, _hwnd) { Adaptive = _adaptive, Sharp = _sharp, DriverProcessing = _driver, Log = m => Log?.Invoke("native: " + m), DriverProcessingFailed = m => Log?.Invoke("native: driver video processing unavailable, using shader: " + m) };
         if (_withAudio)
         {
             _audio = new NativeAudioOut();
@@ -370,7 +371,7 @@ public sealed unsafe class NativePlayer : IDisposable
             if (_hwDecode && HasD3D11(vcodec))
             {
                 _vdec->hw_device_ctx = ffmpeg.av_buffer_ref(_hwdev);
-                _vdec->extra_hw_frames = VideoQueueMax + 5; // 表示中と 1 つ前のフレームも持ち続ける
+                _vdec->extra_hw_frames = VideoQueueMax + 6; // 表示中と、その前の 2 フレームも持ち続ける
                 _getFormat ??= GetFormat;
                 _vdec->get_format = _getFormat;
             }
@@ -453,6 +454,8 @@ public sealed unsafe class NativePlayer : IDisposable
         _cur = null;
         FreePicture(_prev);
         _prev = null;
+        FreePicture(_prev2);
+        _prev2 = null;
         _renderer?.ReleaseFrameResources();
         _audio?.Reset();
         _chain?.Reset();
@@ -917,10 +920,12 @@ public sealed unsafe class NativePlayer : IDisposable
     /// （シーク直後の「前のフレーム」は別の場面か同じ絵で、比べると動きを見誤る）。
     /// 前のフレームが使えなければ、次に表示するフレームと比べる。
     /// </summary>
+    private static bool Adjacent(Picture a, Picture b)
+        => a.F != null && b.F != null && b.Pts - a.Pts > a.Dur * 0.5 && b.Pts - a.Pts < a.Dur * 1.5;
+
     private Picture? MotionReference()
     {
         if (_cur == null || !_cur.Interlaced) return null;
-        bool Adjacent(Picture a, Picture b) => a.F != null && b.Pts - a.Pts > a.Dur * 0.5 && b.Pts - a.Pts < a.Dur * 1.5;
         if (_prev != null && Adjacent(_prev, _cur)) return _prev;
         if (_vq.Count > 0 && Adjacent(_cur, _vq.Peek())) return _vq.Peek();
         return null;
@@ -934,6 +939,11 @@ public sealed unsafe class NativePlayer : IDisposable
         else
         {
             var other = MotionReference();
+            // ドライバーの解除が参照する前後のフレーム（時間的に連続しているものだけ）。
+            var p1 = _cur.Interlaced && _prev != null && Adjacent(_prev, _cur) ? _prev : null;
+            var p2 = p1 != null && _prev2 != null && Adjacent(_prev2, p1) ? _prev2 : null;
+            var nx = _cur.Interlaced && _vq.Count > 0 && Adjacent(_cur, _vq.Peek()) ? _vq.Peek() : null;
+            _renderer.SetDriverReferences(p1 != null ? p1.F : null, p2 != null ? p2.F : null, nx != null ? nx.F : null);
             _renderer.Render(_cur.F, _cur.Id, other != null ? other.F : null, other?.Id ?? 0, FieldFor(_cur, _curField));
         }
         _renderer.Present();
@@ -942,7 +952,8 @@ public sealed unsafe class NativePlayer : IDisposable
     private void ShowNext()
     {
         var next = _vq.Dequeue();
-        FreePicture(_prev);
+        FreePicture(_prev2);
+        _prev2 = _prev;
         _prev = _cur;
         _cur = next;
         _curField = 0;

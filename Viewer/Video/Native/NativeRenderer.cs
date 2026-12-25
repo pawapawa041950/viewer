@@ -198,6 +198,8 @@ float4 PS(VSOut i) : SV_Target {
     /// </summary>
     public bool DriverProcessing { get; set; }
 
+    public Action<string>? Log { get; set; }
+
     /// <summary>ドライバーの動画処理が使えず、自前の描画に切り替えたときの通知（理由）。</summary>
     public Action<string>? DriverProcessingFailed { get; set; }
 
@@ -212,6 +214,32 @@ float4 PS(VSOut i) : SV_Target {
     private long _vpLastId = -1;
     private uint _vpFrameNo;
     private bool _vpFailed;
+    private int _vpPast, _vpFuture;
+    private IntPtr _vpRefArray;                                    // 参照フレームのビューの配列（過去 2 + 未来 1）
+    private ID3D11VideoProcessorInputView? _vpPastHolder, _vpFutureHolder;
+    private AVFrame* _refPast1, _refPast2, _refFuture;
+
+    /// <summary>
+    /// 次の <see cref="Render"/> でドライバーに渡す参照フレーム（表示中のフレームの 1 つ前・2 つ前・1 つ後）。
+    /// 時間的に連続しているものだけを渡す（無ければ null）。ドライバーの動画処理のときだけ使う。
+    /// </summary>
+    public void SetDriverReferences(AVFrame* past1, AVFrame* past2, AVFrame* future)
+    {
+        _refPast1 = past1; _refPast2 = past2; _refFuture = future;
+    }
+
+    private ID3D11VideoProcessorInputView InputView(AVFrame* f)
+    {
+        var ptr = (IntPtr)f->data[0];
+        var slice = (int)(long)f->data[1];
+        if (_vpIn.TryGetValue((ptr, slice), out var view)) return view;
+        _vdev!.CreateVideoProcessorInputView(new ID3D11Texture2D(ptr), _vpEnum, new VideoProcessorInputViewDescription
+        {
+            ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+            Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = (uint)slice },
+        }, out view).CheckError();
+        return _vpIn[(ptr, slice)] = view;
+    }
 
     public ID3D11Device Device => _device;
 
@@ -282,6 +310,7 @@ float4 PS(VSOut i) : SV_Target {
             _slotId[i] = -1;
         }
         if (_sws != null) { ffmpeg.sws_freeContext(_sws); _sws = null; }
+        _refPast1 = _refPast2 = _refFuture = null;
         ReleaseVideoProcessor();
         _vpFailed = false;
     }
@@ -321,6 +350,12 @@ float4 PS(VSOut i) : SV_Target {
                 Usage = VideoUsage.PlaybackNormal,
             };
             _vdev.CreateVideoProcessorEnumerator(ref cd, out _vpEnum).CheckError();
+            // ドライバーが「動きに応じた解除」に使う、前後の参照フレームの枚数。渡さないと単純な解除
+            // （フィールドごとの補間）になり、細い横線がちらつく。
+            _vpEnum.GetVideoProcessorRateConversionCaps(0, out var rc).CheckError();
+            _vpPast = (int)rc.PastFrames;
+            _vpFuture = (int)rc.FutureFrames;
+            Log?.Invoke($"video processor: caps={(int)rc.ProcessorCaps} past={rc.PastFrames} future={rc.FutureFrames}");
             _vdev.CreateVideoProcessor(_vpEnum, 0, out _vp).CheckError();
             // ドライバー独自の画質補正（彩度やコントラストの強調など）は切る。
             _vctx.VideoProcessorSetStreamAutoProcessingMode(_vp, 0, false);
@@ -335,15 +370,7 @@ float4 PS(VSOut i) : SV_Target {
                 ViewDimension = VideoProcessorOutputViewDimension.Texture2D,
             }, out _vpOut).CheckError();
         }
-        if (!_vpIn.TryGetValue((srcPtr, slice), out var input))
-        {
-            _vdev.CreateVideoProcessorInputView(src, _vpEnum, new VideoProcessorInputViewDescription
-            {
-                ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = (uint)slice },
-            }, out input).CheckError();
-            _vpIn[(srcPtr, slice)] = input;
-        }
+        var input = InputView(f);
 
         var tff = (f->flags & ffmpeg.AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
         var interlaced = mode != FieldMode.Weave;
@@ -361,12 +388,42 @@ float4 PS(VSOut i) : SV_Target {
         _vctx.VideoProcessorSetStreamDestRect(_vp, 0, true, new Vortice.RawRect(dx, dy, dx + dw, dy + dh));
         _vctx.VideoProcessorSetOutputTargetRect(_vp, true, new Vortice.RawRect(0, 0, _bbW, _bbH));
         if (id != _vpLastId) { _vpFrameNo++; _vpLastId = id; }
+        // 参照フレーム（[0] が表示中のフレームに一番近い）。連続して渡せる分だけ渡す。
+        bool Usable(AVFrame* r) => r != null && r->format == (int)AVPixelFormat.AV_PIX_FMT_D3D11
+            && r->width == f->width && r->height == f->height;
+        // Vortice は参照フレームの欄（本来は「ビューの配列へのポインター」）をビュー 1 つの型で宣言していて、
+        // 中身のポインターをそのまま書き込む。そこで、配列の番地を中身に持つ入れ物を渡す（解放はしない）。
+        if (_vpRefArray == IntPtr.Zero)
+        {
+            _vpRefArray = Marshal.AllocHGlobal(IntPtr.Size * 3);
+            _vpPastHolder = new ID3D11VideoProcessorInputView(_vpRefArray);
+            _vpFutureHolder = new ID3D11VideoProcessorInputView(_vpRefArray + IntPtr.Size * 2);
+            // 入れ物の中身は COM のオブジェクトではないので、後始末で Release が呼ばれないようにする。
+            GC.SuppressFinalize(_vpPastHolder);
+            GC.SuppressFinalize(_vpFutureHolder);
+        }
+        var past = (IntPtr*)_vpRefArray;
+        var future = past + 2;
+        uint nPast = 0, nFuture = 0;
+        if (interlaced)
+        {
+            if (_vpPast >= 1 && Usable(_refPast1))
+            {
+                past[nPast++] = InputView(_refPast1).NativePointer;
+                if (_vpPast >= 2 && Usable(_refPast2)) past[nPast++] = InputView(_refPast2).NativePointer;
+            }
+            if (_vpFuture >= 1 && Usable(_refFuture)) future[nFuture++] = InputView(_refFuture).NativePointer;
+        }
         var stream = new VideoProcessorStream
         {
             Enable = true,
             OutputIndex = second ? 1u : 0u,
             InputFrameOrField = _vpFrameNo * 2,
             InputSurface = input,
+            PastFrames = nPast,
+            PpPastSurfaces = nPast > 0 ? _vpPastHolder : null,
+            FutureFrames = nFuture,
+            PpFutureSurfaces = nFuture > 0 ? _vpFutureHolder : null,
         };
         _vctx.VideoProcessorBlt(_vp, _vpOut, 0, 1, new[] { stream }).CheckError();
     }

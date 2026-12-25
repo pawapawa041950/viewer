@@ -33,7 +33,7 @@ body { display: flex; flex-direction: row; }
   height: 100%;
 }
 /* 全画面時の背景（既定は黒）も透過にして、下の映像を見せる。 */
-.stage::backdrop { background: transparent; }
+html::backdrop { background: transparent; }
 /* コントロール非表示中は動画上のカーソルも隠す（再生中の没入感。動くと戻る） */
 .stage.idle { cursor: none; }
 

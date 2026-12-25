@@ -586,10 +586,10 @@
     syncRateUi(); // ratechange イベントに依存せず即時反映（syncRateUi は後段で定義・呼び出し時には存在）
   }
   function toggleFullscreen() {
-    // stage（動画＋自前コントロール）を全画面にする。ホストがウィンドウを追随
-    // （ContainsFullScreenElementChanged）。
+    // ページ全体を全画面にする。ホストがウィンドウを追随（ContainsFullScreenElementChanged）。
+    // stage だけを全画面にすると、その外にある左上ボタン群と詳細ペインが全画面中に表示されず、押せない。
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    else stage.requestFullscreen().catch(() => {});
+    else document.documentElement.requestFullscreen().catch(() => {});
   }
 
   // 音量・ミュートの記憶（設定 UI 無しの自動保存。連続変更はデバウンス）。
